@@ -73,9 +73,60 @@ pub fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
         .ok_or_else(ApiError::unauthorized)
 }
 
+/// Token `exam_session` con los ids del intento que el SaaS agrega desde el 2026-12-10
+/// (opcionales: los tokens anteriores no los traen).
+#[derive(Debug, Deserialize)]
+pub struct SesionExamen {
+    #[serde(flatten)]
+    pub base: ExamSessionClaims,
+    #[serde(default)]
+    pub cmid: Option<i64>,
+    #[serde(default)]
+    pub attempt_id: Option<i64>,
+}
+
+impl std::ops::Deref for SesionExamen {
+    type Target = ExamSessionClaims;
+    fn deref(&self) -> &ExamSessionClaims {
+        &self.base
+    }
+}
+
 /// Verifica el token de sesión de examen de la app de escritorio.
-pub fn sesion_examen(cfg: &Config, token: &str, now: i64) -> Result<ExamSessionClaims, ApiError> {
-    qawana_license::verify_exam_session(token, |kid| cfg.saas_key(kid), now).map_err(token_error)
+pub fn sesion_examen(cfg: &Config, token: &str, now: i64) -> Result<SesionExamen, ApiError> {
+    qawana_license::verify_typed(token, qawana_license::TYP_EXAM_SESSION, |kid| cfg.saas_key(kid), now)
+        .map_err(token_error)
+}
+
+/// `cmid` e `attempt_id` del intento. Mandan los del token firmado; si no los trae, los de
+/// `attempt_url`; la app sólo los completa cuando ninguno de los dos los tiene. Lo que mande
+/// la app tiene que coincidir con lo firmado.
+pub fn intento_de_sesion(
+    s: &SesionExamen,
+    cmid_app: Option<i64>,
+    attempt_app: Option<i64>,
+) -> Result<(i64, i64), ApiError> {
+    let (attempt_url, cmid_url) = ids_de_attempt_url(&s.attempt_url);
+    let elegir = |firmado: Option<i64>, url: Option<i64>, app: Option<i64>| -> Result<i64, ApiError> {
+        let firmado = firmado.or(url);
+        if matches!((firmado, app), (Some(f), Some(a)) if f != a) {
+            return Err(ApiError::forbidden("el intento no coincide con la sesión de examen"));
+        }
+        firmado
+            .or(app)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| ApiError::bad_request("faltan cmid o attempt_id positivos"))
+    };
+    if s.cmid.is_some() && cmid_url.is_some() && s.cmid != cmid_url {
+        return Err(ApiError::forbidden("el token no coincide con la URL del intento"));
+    }
+    if s.attempt_id.is_some() && attempt_url.is_some() && s.attempt_id != attempt_url {
+        return Err(ApiError::forbidden("el token no coincide con la URL del intento"));
+    }
+    Ok((
+        elegir(s.cmid, cmid_url, cmid_app)?,
+        elegir(s.attempt_id, attempt_url, attempt_app)?,
+    ))
 }
 
 /// Verifica un token de vista/descarga (firma, tipo, vigencia, audiencia y acción).
@@ -119,6 +170,48 @@ pub fn ids_de_attempt_url(url: &str) -> (Option<i64>, Option<i64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sesion(url: &str, cmid: Option<i64>, attempt_id: Option<i64>) -> SesionExamen {
+        SesionExamen {
+            base: ExamSessionClaims {
+                typ: "exam_session".into(),
+                kid: "k".into(),
+                session_id: "s".into(),
+                institution_id: "i".into(),
+                site_id: "x".into(),
+                moodle_user_id: 1,
+                quiz_id: 2,
+                attempt_url: url.into(),
+                iat: 0,
+                exp: 1,
+            },
+            cmid,
+            attempt_id,
+        }
+    }
+
+    #[test]
+    fn el_intento_sale_del_token_y_la_app_solo_completa() {
+        let sin_ids = "https://m/mod/quiz/view.php";
+        // Token nuevo: manda el token; la app puede omitirlos o repetirlos.
+        let s = sesion(sin_ids, Some(31), Some(900));
+        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (31, 900));
+        assert_eq!(intento_de_sesion(&s, Some(31), Some(900)).unwrap(), (31, 900));
+        assert!(intento_de_sesion(&s, Some(31), Some(901)).is_err());
+        assert!(intento_de_sesion(&s, Some(32), None).is_err());
+        // Token viejo con la URL del intento.
+        let s = sesion("https://m/mod/quiz/attempt.php?attempt=5&cmid=6", None, None);
+        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (6, 5));
+        assert!(intento_de_sesion(&s, Some(6), Some(4)).is_err());
+        // Token viejo sin ids: sólo la app.
+        let s = sesion(sin_ids, None, None);
+        assert_eq!(intento_de_sesion(&s, Some(6), Some(5)).unwrap(), (6, 5));
+        assert!(intento_de_sesion(&s, Some(6), None).is_err());
+        assert!(intento_de_sesion(&s, Some(0), Some(5)).is_err());
+        // El token contradice su propia URL.
+        let s = sesion("https://m/mod/quiz/attempt.php?attempt=5&cmid=6", Some(6), Some(7));
+        assert!(intento_de_sesion(&s, None, None).is_err());
+    }
 
     #[test]
     fn lee_ids_de_la_url_del_intento() {

@@ -526,6 +526,57 @@ async fn el_intento_debe_coincidir_con_la_sesion(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn el_intento_sale_del_token_de_sesion(db: PgPool) {
+    let e = entorno(db);
+    // Token del SaaS desde el 2026-12-10: trae cmid y attempt_id.
+    let now = unix_now();
+    let mut claims = serde_json::to_value(ExamSessionClaims {
+        typ: "exam_session".into(),
+        kid: qawana_license::key_id(&e.clave.verifying_key()),
+        session_id: "exs_8".into(),
+        institution_id: "inst_1".into(),
+        site_id: "site_1".into(),
+        moodle_user_id: 42,
+        quiz_id: 5,
+        attempt_url: "https://espe.qawana.app/mod/quiz/view.php?id=31".into(),
+        iat: now,
+        exp: now + 3600,
+    })
+    .unwrap();
+    claims["cmid"] = json!(31);
+    claims["attempt_id"] = json!(1200);
+    let sesion = qawana_license::sign(&claims, &e.clave);
+
+    // La app ya no tiene que mandarlos, y si los manda deben coincidir.
+    let (st, _) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 1201})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, p) = e
+        .pedir("POST", "/v1/pairings", Some(&sesion), Some(json!({"course_id": 7})))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{p}");
+    let (cmid, attempt): (i64, i64) =
+        sqlx::query_as("SELECT cmid, attempt_id FROM grabaciones WHERE session_id = 'exs_8'")
+            .fetch_one(&e.state.0.db)
+            .await
+            .unwrap();
+    assert_eq!((cmid, attempt), (31, 1200));
+
+    // Token viejo sin ids en la URL: la app tiene que mandarlos.
+    let viejo = e.sesion("exs_9", "");
+    let (st, _) = e
+        .pedir("POST", "/v1/pairings", Some(&viejo), Some(json!({"course_id": 7})))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
 async fn limite_de_canjes_fallidos(db: PgPool) {
     let e = entorno(db);
     for _ in 0..20 {

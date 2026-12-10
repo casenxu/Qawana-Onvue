@@ -105,8 +105,11 @@ async fn grabacion_de_telefono(s: &AppState, headers: &HeaderMap, id: Uuid) -> A
 #[derive(Deserialize)]
 pub struct NuevoEmparejamiento {
     pub course_id: i64,
-    pub cmid: i64,
-    pub attempt_id: i64,
+    /// Opcionales si el token de sesión ya los trae (ver `acceso::intento_de_sesion`).
+    #[serde(default)]
+    pub cmid: Option<i64>,
+    #[serde(default)]
+    pub attempt_id: Option<i64>,
 }
 
 /// `POST /v1/pairings` — la app de escritorio pide un QR para el teléfono.
@@ -116,19 +119,13 @@ pub async fn crear_emparejamiento(
     Json(b): Json<NuevoEmparejamiento>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let c = acceso::sesion_examen(&s.0.cfg, bearer(&headers)?, unix_now())?;
-    if b.course_id <= 0 || b.cmid <= 0 || b.attempt_id <= 0 {
-        return Err(ApiError::bad_request(
-            "course_id, cmid y attempt_id deben ser positivos",
-        ));
+    if b.course_id <= 0 {
+        return Err(ApiError::bad_request("course_id debe ser positivo"));
     }
     if !grabacion::id_seguro(&c.site_id) {
         return Err(ApiError::bad_request("site_id no válido para una ruta"));
     }
-    // Si la URL del intento trae los ids, deben coincidir con los que manda la app.
-    let (attempt, cmid) = acceso::ids_de_attempt_url(&c.attempt_url);
-    if attempt.is_some_and(|a| a != b.attempt_id) || cmid.is_some_and(|m| m != b.cmid) {
-        return Err(ApiError::forbidden("el intento no coincide con la sesión de examen"));
-    }
+    let (cmid, attempt_id) = acceso::intento_de_sesion(&c, b.cmid, b.attempt_id)?;
 
     let mut tx = s.0.db.begin().await?;
     let g = sqlx::query_as::<_, Grabacion>(&format!(
@@ -144,8 +141,8 @@ pub async fn crear_emparejamiento(
     .bind(c.moodle_user_id)
     .bind(b.course_id)
     .bind(c.quiz_id)
-    .bind(b.cmid)
-    .bind(b.attempt_id)
+    .bind(cmid)
+    .bind(attempt_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| match &e {
@@ -154,7 +151,7 @@ pub async fn crear_emparejamiento(
         }
         _ => e.into(),
     })?;
-    if g.attempt_id != b.attempt_id || g.cmid != b.cmid || g.course_id != b.course_id {
+    if g.attempt_id != attempt_id || g.cmid != cmid || g.course_id != b.course_id {
         return Err(ApiError::conflict(
             "attempt_mismatch",
             "la sesión ya tiene una grabación de otro intento",

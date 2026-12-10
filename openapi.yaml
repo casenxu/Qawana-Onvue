@@ -38,7 +38,11 @@ paths:
         Crea la grabación de la sesión si no existe (una por `session_id`) y un
         emparejamiento nuevo de un solo uso y 15 minutos. Un emparejamiento
         nuevo anula los que no se completaron (cambio de teléfono).
-        Si `attempt_url` del token trae `attempt` o `cmid`, deben coincidir.
+        `cmid` y `attempt_id` salen del token `exam_session` (claims que el SaaS
+        agrega desde el 2026-12-10) o, en tokens anteriores, de `attempt_url`.
+        La app sólo tiene que mandarlos si ninguno de los dos los trae; si los
+        manda, deben coincidir con lo firmado (si no, 403). `course_id` lo manda
+        siempre la app: el SaaS no lo conoce.
       security: [{ examSession: [] }]
       requestBody:
         required: true
@@ -46,11 +50,11 @@ paths:
           application/json:
             schema:
               type: object
-              required: [course_id, cmid, attempt_id]
+              required: [course_id]
               properties:
                 course_id: { type: integer, minimum: 1 }
-                cmid: { type: integer, minimum: 1 }
-                attempt_id: { type: integer, minimum: 1 }
+                cmid: { type: integer, minimum: 1, description: Respaldo si el token no lo trae. }
+                attempt_id: { type: integer, minimum: 1, description: Respaldo si el token no lo trae. }
       responses:
         "201":
           description: Emparejamiento creado
@@ -69,6 +73,7 @@ paths:
                   code: { type: string, pattern: "^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$" }
                   expires_at: { type: integer }
                   server_time: { type: integer }
+        "400": { $ref: "#/components/responses/Problem" }
         "401": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "409":

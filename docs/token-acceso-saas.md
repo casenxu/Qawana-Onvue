@@ -75,10 +75,11 @@ vive en `src/acceso.rs` de este servicio para no cambiar el crate compartido.
 
 ## Lo que también falta en el SaaS o en el plugin
 
-- **Ids del intento en `exam_session`.** Hoy el token no trae `course_id`,
-  `cmid` ni `attempt_id`; la app los envía al crear el emparejamiento y el
-  servicio los cruza con `attempt_url` cuando la URL los trae. Lo más seguro
-  es que el SaaS los agregue al token (sin romper `/v1`: claims opcionales).
+- **Ids del intento en `exam_session`.** ✅ Desde el commit `c40a1ba` del SaaS
+  (sin desplegar) el token trae `cmid` y, si `attempt_url` tiene `attempt=`,
+  `attempt_id`; este servicio los prefiere a los de la app y exige que
+  coincidan (`acceso::intento_de_sesion`). Falta `course_id`: el SaaS no lo
+  conoce, así que lo sigue mandando la app.
 - **Estado para el reporte de Moodle.** Para la columna «Grabación lateral»
   (grabando, procesando, lista, con huecos, sin grabación) el plugin necesita
   consultar el estado por intento. Propuesta: el SaaS expone
