@@ -50,6 +50,9 @@ Contrato completo en [`openapi.yaml`](openapi.yaml).
 | `POST /v1/pairings/claim` | teléfono | canjea QR o código → token de grabación + número de 4 dígitos |
 | `POST /v1/pairings/{id}/confirm` | app | confirma el número y activa el token del teléfono |
 | `GET /v1/recordings/{id}` | app | estado, partes, huecos |
+| `PUT /v1/recordings/{id}/attempt` | app | fija el intento de Moodle al empezar el examen (una vez) |
+| `PUT /v1/recordings/{id}/frame` | teléfono | foto del encuadre (JPEG ≤ 60 000 bytes) |
+| `GET /v1/recordings/{id}/frame` | app | la muestra al estudiante para confirmar el encuadre |
 | `POST /v1/recordings/{id}/parts` | teléfono | URL firmada V4 `PUT` para la parte `n` |
 | `POST /v1/recordings/{id}/parts/{n}/done` | teléfono | registra hash y hora del servidor |
 | `POST /v1/recordings/{id}/finish` | app o teléfono | cierra; tras 2 min se une |
@@ -111,7 +114,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 Qawana-App: el código fuente es idéntico y sólo cambia el `Cargo.toml`. Por eso
 `cargo fmt` se corre sólo sobre `qawana-onvue`.
 
-## Despliegue (todavía no)
+El teléfono llama por `https://mobile.qawana.app/v1/…` (nginx de esa página pasa
+`/v1/pairings/claim` y `/v1/recordings/…` aquí, sin CORS); el video va directo al bucket.
+
+## Despliegue
+
+`bash deploy/publicar-onvue.sh` desde el Mac: sube el último commit y corre
+[`deploy/servidor.sh`](deploy/servidor.sh) en la VM (respaldo y `volver.sh`, imagen,
+secretos de Secret Manager sin mostrarlos, Quadlet, nginx y pruebas de humo).
 
 - [`Containerfile`](Containerfile): imagen con el binario y ffmpeg de Debian.
 - [`deploy/qawana-onvue.container`](deploy/qawana-onvue.container): unidad
@@ -122,15 +132,16 @@ Qawana-App: el código fuente es idéntico y sólo cambia el `Cargo.toml`. Por e
 
 ## Pendiente
 
-- **Despliegue** en la VM (imagen, secretos, base `onvue` en Cloud SQL, nginx).
+- **Despliegue**: script listo (`deploy/publicar-onvue.sh`); lo corre Casen.
 - **CDN:** confirmar en producción que Cloud CDN deja pasar
   `response-content-disposition` con la firma `URLPrefix`; si no, poner la
   descarga en un objeto con `Content-Disposition` propio.
 - **Bucket:** CORS sólo para `mobile.qawana.app` (PUT con `content-type` y
   `x-goog-content-length-range`) y reglas de ciclo de vida (partes a 7 días,
   Nearline a 30, borrado a 1 año), retención legal.
-- **SaaS:** token `recording_access` y estado por intento para Moodle
-  (`docs/token-acceso-saas.md`); ids del intento en `exam_session`.
-- **Teléfono** (`mobile.qawana.app/segunda-camara`), **app de escritorio**
-  (paso «Segunda cámara») y **plugin de Moodle** (columna, capacidades, rol).
+- **SaaS:** estado por intento para Moodle (`docs/token-acceso-saas.md`). El token
+  `recording_access` y los ids en `exam_session` ya están (SaaS `c40a1ba`).
+- **Plugin de Moodle:** bandera `second_camera` en la política del cuestionario (la app
+  ya la lee, apagada por defecto), columna, capacidades y rol. Teléfono
+  (`apps/registro-movil/src/segunda/`) y app (`screens/SegundaCamara.jsx`) ya están en el monorepo.
 - Marca de agua en los metadatos del MP4 descargado (hoy sólo en el nombre).
