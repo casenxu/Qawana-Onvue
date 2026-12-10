@@ -1,0 +1,27 @@
+# Unidad Quadlet de ejemplo (podman + systemd), como el Dashboard.
+# Copiar a /etc/containers/systemd/qawana-onvue.container y luego:
+#   systemctl daemon-reload && systemctl start qawana-onvue
+# Todavía NO desplegado.
+[Unit]
+Description=Qawana: servicio de grabaciones de la segunda cámara
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/qawana-onvue:latest
+ContainerName=qawana-onvue
+EnvironmentFile=/srv/onvue/config/onvue.env
+Volume=/srv/onvue/trabajo:/srv/onvue/trabajo:Z
+# El contenedor usa la red del host para llegar al servidor de metadatos de GCP
+# (token y correo de la cuenta onvue-app) y a Cloud SQL por IP privada.
+# Escucha en 127.0.0.1:8090 (ONVUE_BIND): sólo nginx del mismo servidor llega.
+Network=host
+HealthCmd=curl -fsS http://127.0.0.1:8090/salud
+HealthInterval=15s
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,405 @@
+openapi: 3.1.0
+info:
+  title: Qawana · servicio de grabaciones de la segunda cámara
+  version: 0.1.0
+  description: |
+    Etapa 1: el teléfono graba de lado y sube el video por partes directo al
+    bucket con URL firmadas; el servicio lleva el índice, une las partes en un
+    MP4 y entrega el video por Cloud CDN con enlaces firmados de 5 minutos.
+
+    Todas las horas son del servidor (segundos Unix). Sólo identificadores de
+    Moodle y del SaaS: ningún nombre ni correo.
+
+    Errores: `application/problem+json` con `title` estable.
+servers:
+  - url: https://onvue.qawana.app
+tags:
+  - name: emparejamiento
+  - name: grabación
+  - name: vista
+paths:
+  /salud:
+    get:
+      summary: Estado del servicio (incluye la base de datos)
+      responses:
+        "200":
+          description: ok
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+        "503":
+          description: sin base de datos
+
+  /v1/pairings:
+    post:
+      tags: [emparejamiento]
+      summary: La app de escritorio pide un QR y un código para el teléfono
+      description: |
+        Crea la grabación de la sesión si no existe (una por `session_id`) y un
+        emparejamiento nuevo de un solo uso y 15 minutos. Un emparejamiento
+        nuevo anula los que no se completaron (cambio de teléfono).
+        Si `attempt_url` del token trae `attempt` o `cmid`, deben coincidir.
+      security: [{ examSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [course_id, cmid, attempt_id]
+              properties:
+                course_id: { type: integer, minimum: 1 }
+                cmid: { type: integer, minimum: 1 }
+                attempt_id: { type: integer, minimum: 1 }
+      responses:
+        "201":
+          description: Emparejamiento creado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pairing_id, recording_id, qr_url, qr_token, code, expires_at, server_time]
+                properties:
+                  pairing_id: { type: string, format: uuid }
+                  recording_id: { type: string, format: uuid }
+                  qr_url:
+                    type: string
+                    description: "`https://mobile.qawana.app/segunda-camara#t=<qr_token>`"
+                  qr_token: { type: string, description: 32 bytes en base64url }
+                  code: { type: string, pattern: "^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$" }
+                  expires_at: { type: integer }
+                  server_time: { type: integer }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409":
+          description: "`attempt_taken`, `attempt_mismatch` o `recording_closed`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+  /v1/pairings/claim:
+    post:
+      tags: [emparejamiento]
+      summary: El teléfono canjea el QR o el código corto
+      description: |
+        Devuelve el token de grabación (aún inactivo) y el número de 4 dígitos
+        que el teléfono muestra; el estudiante lo escribe en la app de
+        escritorio. Límite: 20 canjes fallidos por IP cada 10 minutos.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Uno de los dos.
+              properties:
+                token: { type: string }
+                code: { type: string, description: Acepta minúsculas, espacios y sin guion }
+      responses:
+        "200":
+          description: Canjeado
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pairing_id, recording_id, recording_token, confirmation_number, part_seconds, max_part_bytes, server_time]
+                properties:
+                  pairing_id: { type: string, format: uuid }
+                  recording_id: { type: string, format: uuid }
+                  recording_token: { type: string, description: "Se usa como `Bearer`; se activa al confirmar; dura 6 h" }
+                  confirmation_number: { type: string, pattern: "^[0-9]{4}$" }
+                  part_seconds: { type: integer, examples: [10] }
+                  max_part_bytes: { type: integer }
+                  server_time: { type: integer }
+        "400": { $ref: "#/components/responses/Problem" }
+        "410":
+          description: "`pairing_invalid`: no existe, venció o ya se usó"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+        "429":
+          description: "`too_many_attempts`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+  /v1/pairings/{id}:
+    get:
+      tags: [emparejamiento]
+      summary: Estado del emparejamiento (la app lo consulta mientras muestra el QR)
+      security: [{ examSession: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: Estado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pairing_id: { type: string, format: uuid }
+                  recording_id: { type: string, format: uuid }
+                  status: { type: string, enum: [pendiente, vencido, canjeado, confirmado, cancelado] }
+                  expires_at: { type: integer }
+                  claimed_at: { type: [integer, "null"] }
+                  confirmed_at: { type: [integer, "null"] }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /v1/pairings/{id}/confirm:
+    post:
+      tags: [emparejamiento]
+      summary: La app confirma el número de 4 dígitos que muestra el teléfono
+      description: |
+        Al confirmar se activa el token de grabación del teléfono (y deja de
+        valer el de un teléfono anterior). Tras 5 números equivocados el
+        emparejamiento se cancela.
+      security: [{ examSession: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number]
+              properties:
+                number: { type: string, pattern: "^[0-9]{4}$" }
+      responses:
+        "200":
+          description: Confirmado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: confirmed }
+                  recording_id: { type: string, format: uuid }
+        "409":
+          description: "`pairing_not_claimed` o `pairing_cancelled`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+        "422":
+          description: "`wrong_number`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+  /v1/recordings/{id}:
+    get:
+      tags: [grabación]
+      summary: Estado de la grabación para la app de escritorio
+      security: [{ examSession: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: Estado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recording_id: { type: string, format: uuid }
+                  status: { $ref: "#/components/schemas/EstadoGrabacion" }
+                  parts_requested: { type: integer }
+                  parts_uploaded: { type: integer }
+                  last_part_at: { type: [integer, "null"] }
+                  gaps: { type: array, items: { $ref: "#/components/schemas/Hueco" } }
+                  final_sha256: { type: [string, "null"] }
+                  duration_seconds: { type: [number, "null"] }
+                  server_time: { type: integer }
+
+  /v1/recordings/{id}/parts:
+    post:
+      tags: [grabación]
+      summary: El teléfono pide una URL firmada V4 para subir una parte
+      description: |
+        `PUT` directo a Cloud Storage, válida 2 minutos, limitada a esa ruta,
+        a ese tipo y al tamaño declarado (cabecera firmada
+        `x-goog-content-length-range`). El teléfono debe enviar exactamente
+        las cabeceras de `headers`. La hora de la parte (`part_time`) es la
+        del servidor la primera vez que se pide; pedirla de nuevo (reintento)
+        da otra URL y conserva la hora.
+
+        Ruta: `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/intentos/<intento>/partes/NNNNNN.<mp4|webm>`.
+        Cada parte debe ser un archivo de video completo (el teléfono
+        reinicia MediaRecorder en cada parte).
+      security: [{ recordingToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [n, content_type, bytes]
+              properties:
+                n: { type: integer, minimum: 1, maximum: 999999 }
+                content_type: { type: string, examples: ["video/mp4", "video/webm;codecs=vp8"] }
+                bytes: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: URL firmada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  n: { type: integer }
+                  object: { type: string }
+                  url: { type: string }
+                  method: { type: string, const: PUT }
+                  headers:
+                    type: object
+                    additionalProperties: { type: string }
+                    examples: [{ content-type: video/webm, x-goog-content-length-range: "0,612345" }]
+                  expires_at: { type: integer }
+                  part_time: { type: integer }
+                  server_time: { type: integer }
+        "409":
+          description: "`pairing_unconfirmed`, `recording_closed` o `part_already_uploaded`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+
+  /v1/recordings/{id}/parts/{n}/done:
+    post:
+      tags: [grabación]
+      summary: El teléfono avisa que subió la parte
+      description: |
+        El servicio comprueba que el objeto existe en el bucket y que no supera
+        el tamaño pedido, y guarda el SHA-256 que calculó el teléfono con la
+        hora del servidor. Al unir, el hash se vuelve a comprobar.
+        Repetir con el mismo hash es idempotente.
+      security: [{ recordingToken: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: n, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256]
+              properties:
+                sha256: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
+      responses:
+        "200":
+          description: Registrada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  n: { type: integer }
+                  received_at: { type: integer }
+                  bytes: { type: integer }
+        "409":
+          description: "`part_missing` o `part_already_uploaded`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+  /v1/recordings/{id}/finish:
+    post:
+      tags: [grabación]
+      summary: Fin del examen
+      description: |
+        Lo llama la app (token de sesión) o el teléfono (token de grabación).
+        La grabación pasa a `cerrando`; el teléfono puede seguir subiendo lo
+        que falte. Pasado `merge_after` (2 minutos), un trabajo une las partes
+        en `final.mp4` (H.264, 480p, sin audio, faststart), genera una
+        miniatura por minuto y guarda `manifiesto.json` con hashes y huecos.
+        Si el teléfono deja de subir y su token vence (6 h) sin cierre, la
+        grabación se une igual.
+      security: [{ examSession: [] }, { recordingToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: Cierre registrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recording_id: { type: string, format: uuid }
+                  status: { $ref: "#/components/schemas/EstadoGrabacion" }
+                  merge_after: { type: [integer, "null"] }
+
+  /ver:
+    get:
+      tags: [vista]
+      summary: Reproductor (entrada desde Moodle o el panel)
+      description: |
+        `t` es un token `qw1` `recording_access` firmado por el SaaS, de 60 s
+        y un solo uso (ver `docs/token-acceso-saas.md`). Cada uso queda en la
+        auditoría. La página carga el MP4 desde Cloud CDN con una firma
+        `URLPrefix` de 5 minutos sobre la carpeta de la grabación.
+      parameters: [{ $ref: "#/components/parameters/TokenAcceso" }]
+      responses:
+        "200":
+          description: Página HTML con el reproductor, los huecos y el SHA-256 (o el estado si aún no está lista)
+          content: { text/html: { schema: { type: string } } }
+        "401":
+          description: "`unauthorized`, `token_expired` o `token_used`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /descargar:
+    get:
+      tags: [vista]
+      summary: Descarga del MP4 (redirige al CDN)
+      description: |
+        Igual que `/ver` con `action = download`. Redirige al CDN con
+        `response-content-disposition=attachment` y un nombre de archivo que
+        dice quién descargó y cuándo:
+        `qawana-<sitio>-intento<intento>-u<usuario>-<AAAAMMDDTHHMMSSZ>.mp4`.
+      parameters: [{ $ref: "#/components/parameters/TokenAcceso" }]
+      responses:
+        "302": { description: Redirección a la URL firmada del CDN }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409":
+          description: "`recording_not_ready`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
+components:
+  securitySchemes:
+    examSession:
+      type: http
+      scheme: bearer
+      description: Token `qw1` `exam_session` del SaaS (app de escritorio).
+    recordingToken:
+      type: http
+      scheme: bearer
+      description: Token de grabación del teléfono (de `/v1/pairings/claim`, activo tras confirmar).
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    TokenAcceso:
+      name: t
+      in: query
+      required: true
+      schema: { type: string }
+  responses:
+    Problem:
+      description: Error
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+    EstadoGrabacion:
+      type: string
+      enum: [pendiente, grabando, cerrando, procesando, lista, sin_grabacion, fallida]
+    Hueco:
+      type: object
+      properties:
+        desde: { type: integer }
+        hasta: { type: integer }
+        tipo:
+          type: string
+          enum: [sin_video, hora_incierta]
+          description: "`sin_video`: faltan partes. `hora_incierta`: hay video pero las partes llegaron tarde."
+        partes: { type: array, items: { type: integer } }
