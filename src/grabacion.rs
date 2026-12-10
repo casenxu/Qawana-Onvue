@@ -14,7 +14,8 @@ pub struct Grabacion {
     pub course_id: i64,
     pub quiz_id: i64,
     pub cmid: i64,
-    pub attempt_id: i64,
+    /// Se conoce cuando la app crea el intento (después del emparejamiento).
+    pub attempt_id: Option<i64>,
     pub estado: String,
     pub token_grabacion_exp: Option<OffsetDateTime>,
     pub creada_en: OffsetDateTime,
@@ -50,11 +51,12 @@ pub fn id_seguro(s: &str) -> bool {
 }
 
 impl Grabacion {
-    /// `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/intentos/<intento>`
+    /// `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/sesiones/<sesión>`. Va por sesión y no
+    /// por intento porque el teléfono empieza a subir antes de que exista el intento.
     pub fn carpeta(&self) -> String {
         format!(
-            "sitios/{}/cursos/{}/cuestionarios/{}/intentos/{}",
-            self.site_id, self.course_id, self.cmid, self.attempt_id
+            "sitios/{}/cursos/{}/cuestionarios/{}/sesiones/{}",
+            self.site_id, self.course_id, self.cmid, self.session_id
         )
     }
     pub fn objeto_parte(&self, n: i32, ext: &str) -> String {
@@ -167,7 +169,7 @@ pub struct Manifiesto {
     pub course_id: i64,
     pub quiz_id: i64,
     pub cmid: i64,
-    pub attempt_id: i64,
+    pub attempt_id: Option<i64>,
     pub moodle_user_id: i64,
     pub segundos_parte: i64,
     pub partes: Vec<ParteManifiesto>,
@@ -186,14 +188,14 @@ mod tests {
     #[test]
     fn rutas_en_el_bucket() {
         let g = ejemplo();
-        assert_eq!(g.carpeta(), "sitios/site_1/cursos/7/cuestionarios/31/intentos/900");
+        assert_eq!(g.carpeta(), "sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1");
         assert_eq!(
             g.objeto_parte(12, "webm"),
-            "sitios/site_1/cursos/7/cuestionarios/31/intentos/900/partes/000012.webm"
+            "sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1/partes/000012.webm"
         );
         assert_eq!(
             g.objeto_miniatura(3),
-            "sitios/site_1/cursos/7/cuestionarios/31/intentos/900/miniaturas/0003.jpg"
+            "sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1/miniaturas/0003.jpg"
         );
     }
 
@@ -263,7 +265,7 @@ mod tests {
             course_id: 7,
             quiz_id: 5,
             cmid: 31,
-            attempt_id: 900,
+            attempt_id: Some(900),
             estado: "grabando".into(),
             token_grabacion_exp: None,
             creada_en: OffsetDateTime::UNIX_EPOCH,

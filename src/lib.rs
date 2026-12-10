@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::HeaderMap;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 
 use crate::config::Config;
@@ -57,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/pairings/{id}", get(api::estado_emparejamiento))
         .route("/v1/pairings/{id}/confirm", post(api::confirmar))
         .route("/v1/recordings/{id}", get(api::estado_grabacion))
+        .route("/v1/recordings/{id}/attempt", put(api::fijar_intento_grabacion))
         .route("/v1/recordings/{id}/parts", post(api::pedir_parte))
         .route("/v1/recordings/{id}/parts/{n}/done", post(api::parte_subida))
         .route("/v1/recordings/{id}/finish", post(api::cerrar))

@@ -125,6 +125,9 @@ pub async fn crear_emparejamiento(
     if !grabacion::id_seguro(&c.site_id) {
         return Err(ApiError::bad_request("site_id no válido para una ruta"));
     }
+    if !grabacion::id_seguro(&c.session_id) {
+        return Err(ApiError::bad_request("session_id no válido para una ruta"));
+    }
     let (cmid, attempt_id) = acceso::intento_de_sesion(&c, b.cmid, b.attempt_id)?;
 
     let mut tx = s.0.db.begin().await?;
@@ -151,7 +154,9 @@ pub async fn crear_emparejamiento(
         }
         _ => e.into(),
     })?;
-    if g.attempt_id != attempt_id || g.cmid != cmid || g.course_id != b.course_id {
+    // El intento puede llegar después (`PUT …/attempt`); si ya está, no puede cambiar.
+    let otro_intento = matches!((g.attempt_id, attempt_id), (Some(a), Some(b)) if a != b);
+    if otro_intento || g.cmid != cmid || g.course_id != b.course_id {
         return Err(ApiError::conflict(
             "attempt_mismatch",
             "la sesión ya tiene una grabación de otro intento",
@@ -159,6 +164,11 @@ pub async fn crear_emparejamiento(
     }
     if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
         return Err(ApiError::conflict("recording_closed", "la grabación ya se cerró"));
+    }
+    if g.attempt_id.is_none() {
+        if let Some(a) = attempt_id {
+            fijar_intento(&mut tx, g.id, a).await?;
+        }
     }
     // Un emparejamiento nuevo anula los que no se completaron.
     sqlx::query("UPDATE emparejamientos SET estado = 'cancelado' WHERE grabacion_id = $1 AND estado IN ('pendiente', 'canjeado')")
@@ -194,6 +204,64 @@ pub async fn crear_emparejamiento(
             "server_time": unix_now(),
         })),
     ))
+}
+
+/// Fija el intento de una grabación que aún no lo tiene.
+async fn fijar_intento(tx: &mut sqlx::PgConnection, id: Uuid, attempt_id: i64) -> ApiResult<()> {
+    sqlx::query("UPDATE grabaciones SET attempt_id = $2 WHERE id = $1 AND attempt_id IS NULL")
+        .bind(id)
+        .bind(attempt_id)
+        .execute(tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => {
+                ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
+            }
+            _ => e.into(),
+        })?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct IntentoGrabacion {
+    pub attempt_id: i64,
+}
+
+/// `PUT /v1/recordings/{id}/attempt` — la app avisa el intento de Moodle cuando lo crea
+/// (al empezar el examen, después de emparejar el teléfono). Se fija una sola vez.
+pub async fn fijar_intento_grabacion(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<IntentoGrabacion>,
+) -> ApiResult<Json<Value>> {
+    let c = acceso::sesion_examen(&s.0.cfg, bearer(&headers)?, unix_now())?;
+    if b.attempt_id <= 0 {
+        return Err(ApiError::bad_request("attempt_id debe ser positivo"));
+    }
+    let firmado = c.attempt_id.or(acceso::ids_de_attempt_url(&c.attempt_url).0);
+    if firmado.is_some_and(|f| f != b.attempt_id) {
+        return Err(ApiError::forbidden("el intento no coincide con la sesión de examen"));
+    }
+    let attempt_id = b.attempt_id;
+    let g = grabacion_por_id(&s, id).await?;
+    if g.session_id != c.session_id {
+        return Err(ApiError::forbidden("la grabación es de otra sesión"));
+    }
+    match g.attempt_id {
+        Some(a) if a == attempt_id => {}
+        Some(_) => {
+            return Err(ApiError::conflict(
+                "attempt_mismatch",
+                "la grabación ya tiene otro intento",
+            ))
+        }
+        None => {
+            let mut conn = s.0.db.acquire().await?;
+            fijar_intento(&mut conn, g.id, attempt_id).await?;
+        }
+    }
+    Ok(Json(json!({ "recording_id": g.id, "attempt_id": attempt_id })))
 }
 
 /// `GET /v1/pairings/{id}` — la app consulta si el teléfono ya canjeó.

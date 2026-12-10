@@ -53,8 +53,8 @@ paths:
               required: [course_id]
               properties:
                 course_id: { type: integer, minimum: 1 }
-                cmid: { type: integer, minimum: 1, description: Respaldo si el token no lo trae. }
-                attempt_id: { type: integer, minimum: 1, description: Respaldo si el token no lo trae. }
+                cmid: { type: integer, minimum: 1, description: Obligatorio si el token no lo trae. }
+                attempt_id: { type: integer, minimum: 1, description: "Opcional: si aún no existe el intento, se fija después con `PUT /v1/recordings/{id}/attempt`." }
       responses:
         "201":
           description: Emparejamiento creado
@@ -205,6 +205,42 @@ paths:
                   duration_seconds: { type: [number, "null"] }
                   server_time: { type: integer }
 
+  /v1/recordings/{id}/attempt:
+    put:
+      tags: [grabación]
+      summary: La app fija el intento de Moodle cuando lo crea
+      description: |
+        La app empareja el teléfono antes de crear el intento (el lanzamiento trae
+        `view.php`), así que avisa el `attempt_id` al empezar el examen. Se fija una
+        sola vez: repetir el mismo es idempotente; otro distinto da 409. Si el token
+        `exam_session` trae `attempt_id`, debe coincidir (403).
+      security: [{ examSession: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attempt_id]
+              properties:
+                attempt_id: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Intento fijado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recording_id: { type: string, format: uuid }
+                  attempt_id: { type: integer }
+        "400": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409":
+          description: "`attempt_mismatch` o `attempt_taken`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+
   /v1/recordings/{id}/parts:
     post:
       tags: [grabación]
@@ -217,7 +253,7 @@ paths:
         del servidor la primera vez que se pide; pedirla de nuevo (reintento)
         da otra URL y conserva la hora.
 
-        Ruta: `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/intentos/<intento>/partes/NNNNNN.<mp4|webm>`.
+        Ruta: `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/sesiones/<session_id>/partes/NNNNNN.<mp4|webm>`.
         Cada parte debe ser un archivo de video completo (el teléfono
         reinicia MediaRecorder en cada parte).
       security: [{ recordingToken: [] }]

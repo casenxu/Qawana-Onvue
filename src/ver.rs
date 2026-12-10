@@ -182,7 +182,7 @@ pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<
          <dt>SHA-256 del MP4</dt><dd><code>{sha}</code></dd></dl>\
          <p>Este enlace vence en 5 minutos. Cada vista queda registrada.</p>",
         video = esc(&video),
-        intento = g.attempt_id,
+        intento = g.attempt_id.map_or_else(|| "—".into(), |a| a.to_string()),
         dur = g.duracion_seg.map(|d| format!("{d:.0}")).unwrap_or_else(|| "—".into()),
         sha = esc(g.final_sha256.as_deref().unwrap_or("—")),
     );
@@ -204,7 +204,7 @@ pub fn nombre_descarga(g: &Grabacion, c: &RecordingAccessClaims, now: i64) -> St
         Some(p) if crate::grabacion::id_seguro(p) => format!("panel-{p}"),
         _ => format!("u{}", c.moodle_user_id),
     };
-    format!("qawana-{}-intento{}-{quien}-{cuando}.mp4", g.site_id, g.attempt_id)
+    format!("qawana-{}-intento{}-{quien}-{cuando}.mp4", g.site_id, c.attempt_id)
 }
 
 /// `GET /descargar?t=<token>` — redirige al CDN con `response-content-disposition=attachment`.

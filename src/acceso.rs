@@ -99,34 +99,31 @@ pub fn sesion_examen(cfg: &Config, token: &str, now: i64) -> Result<SesionExamen
 }
 
 /// `cmid` e `attempt_id` del intento. Mandan los del token firmado; si no los trae, los de
-/// `attempt_url`; la app sólo los completa cuando ninguno de los dos los tiene. Lo que mande
-/// la app tiene que coincidir con lo firmado.
+/// `attempt_url`; la app sólo completa lo que falte, y lo que mande tiene que coincidir con lo
+/// firmado. `cmid` es obligatorio; `attempt_id` puede faltar (la app empareja el teléfono antes
+/// de crear el intento y lo fija después).
 pub fn intento_de_sesion(
     s: &SesionExamen,
     cmid_app: Option<i64>,
     attempt_app: Option<i64>,
-) -> Result<(i64, i64), ApiError> {
+) -> Result<(i64, Option<i64>), ApiError> {
     let (attempt_url, cmid_url) = ids_de_attempt_url(&s.attempt_url);
-    let elegir = |firmado: Option<i64>, url: Option<i64>, app: Option<i64>| -> Result<i64, ApiError> {
-        let firmado = firmado.or(url);
+    if (s.cmid.is_some() && cmid_url.is_some() && s.cmid != cmid_url)
+        || (s.attempt_id.is_some() && attempt_url.is_some() && s.attempt_id != attempt_url)
+    {
+        return Err(ApiError::forbidden("el token no coincide con la URL del intento"));
+    }
+    let elegir = |firmado: Option<i64>, app: Option<i64>| -> Result<Option<i64>, ApiError> {
         if matches!((firmado, app), (Some(f), Some(a)) if f != a) {
             return Err(ApiError::forbidden("el intento no coincide con la sesión de examen"));
         }
-        firmado
-            .or(app)
-            .filter(|v| *v > 0)
-            .ok_or_else(|| ApiError::bad_request("faltan cmid o attempt_id positivos"))
+        match firmado.or(app) {
+            Some(v) if v <= 0 => Err(ApiError::bad_request("cmid y attempt_id deben ser positivos")),
+            v => Ok(v),
+        }
     };
-    if s.cmid.is_some() && cmid_url.is_some() && s.cmid != cmid_url {
-        return Err(ApiError::forbidden("el token no coincide con la URL del intento"));
-    }
-    if s.attempt_id.is_some() && attempt_url.is_some() && s.attempt_id != attempt_url {
-        return Err(ApiError::forbidden("el token no coincide con la URL del intento"));
-    }
-    Ok((
-        elegir(s.cmid, cmid_url, cmid_app)?,
-        elegir(s.attempt_id, attempt_url, attempt_app)?,
-    ))
+    let cmid = elegir(s.cmid.or(cmid_url), cmid_app)?.ok_or_else(|| ApiError::bad_request("falta cmid"))?;
+    Ok((cmid, elegir(s.attempt_id.or(attempt_url), attempt_app)?))
 }
 
 /// Verifica un token de vista/descarga (firma, tipo, vigencia, audiencia y acción).
@@ -195,18 +192,20 @@ mod tests {
         let sin_ids = "https://m/mod/quiz/view.php";
         // Token nuevo: manda el token; la app puede omitirlos o repetirlos.
         let s = sesion(sin_ids, Some(31), Some(900));
-        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (31, 900));
-        assert_eq!(intento_de_sesion(&s, Some(31), Some(900)).unwrap(), (31, 900));
+        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (31, Some(900)));
+        assert_eq!(intento_de_sesion(&s, Some(31), Some(900)).unwrap(), (31, Some(900)));
         assert!(intento_de_sesion(&s, Some(31), Some(901)).is_err());
         assert!(intento_de_sesion(&s, Some(32), None).is_err());
         // Token viejo con la URL del intento.
         let s = sesion("https://m/mod/quiz/attempt.php?attempt=5&cmid=6", None, None);
-        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (6, 5));
+        assert_eq!(intento_de_sesion(&s, None, None).unwrap(), (6, Some(5)));
         assert!(intento_de_sesion(&s, Some(6), Some(4)).is_err());
         // Token viejo sin ids: sólo la app.
         let s = sesion(sin_ids, None, None);
-        assert_eq!(intento_de_sesion(&s, Some(6), Some(5)).unwrap(), (6, 5));
-        assert!(intento_de_sesion(&s, Some(6), None).is_err());
+        assert_eq!(intento_de_sesion(&s, Some(6), Some(5)).unwrap(), (6, Some(5)));
+        // Sin intento todavía: se empareja igual; sin cmid, no.
+        assert_eq!(intento_de_sesion(&s, Some(6), None).unwrap(), (6, None));
+        assert!(intento_de_sesion(&s, None, Some(5)).is_err());
         assert!(intento_de_sesion(&s, Some(0), Some(5)).is_err());
         // El token contradice su propia URL.
         let s = sesion("https://m/mod/quiz/attempt.php?attempt=5&cmid=6", Some(6), Some(7));

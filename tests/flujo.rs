@@ -324,7 +324,7 @@ async fn flujo_completo_hasta_el_mp4(db: PgPool) {
         Some("lista")
     );
 
-    let carpeta = "sitios/site_1/cursos/7/cuestionarios/31/intentos/900";
+    let carpeta = "sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1";
     let final_mp4 = std::fs::read(e.bucket.ruta(&format!("{carpeta}/final.mp4"))).unwrap();
     assert_eq!(final_mp4, b"parte-1parte-2parte-3");
     let m: Value =
@@ -568,12 +568,66 @@ async fn el_intento_sale_del_token_de_sesion(db: PgPool) {
             .unwrap();
     assert_eq!((cmid, attempt), (31, 1200));
 
-    // Token viejo sin ids en la URL: la app tiene que mandarlos.
+    // Token viejo sin ids en la URL: la app tiene que mandar al menos el cmid.
     let viejo = e.sesion("exs_9", "");
     let (st, _) = e
         .pedir("POST", "/v1/pairings", Some(&viejo), Some(json!({"course_id": 7})))
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn el_intento_se_fija_despues_de_emparejar(db: PgPool) {
+    let e = entorno(db);
+    // Como hoy: el lanzamiento trae view.php y el intento aún no existe.
+    let sesion = e.sesion("exs_10", "https://espe.qawana.app/mod/quiz/view.php?id=31");
+    let (st, p) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{p}");
+    let rec = p["recording_id"].as_str().unwrap().to_string();
+    let uri = format!("/v1/recordings/{rec}/attempt");
+
+    let (st, r) = e
+        .pedir("PUT", &uri, Some(&sesion), Some(json!({"attempt_id": 1300})))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    // Repetirlo es idempotente; cambiarlo, no.
+    let (st, _) = e
+        .pedir("PUT", &uri, Some(&sesion), Some(json!({"attempt_id": 1300})))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = e
+        .pedir("PUT", &uri, Some(&sesion), Some(json!({"attempt_id": 1301})))
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    // Otra sesión no puede fijarlo ni tomar el mismo intento.
+    let otra = e.sesion("exs_11", "");
+    let (st, _) = e
+        .pedir("PUT", &uri, Some(&otra), Some(json!({"attempt_id": 1300})))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&otra),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 1300})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (attempt,): (Option<i64>,) = sqlx::query_as("SELECT attempt_id FROM grabaciones WHERE id = $1::uuid")
+        .bind(&rec)
+        .fetch_one(&e.state.0.db)
+        .await
+        .unwrap();
+    assert_eq!(attempt, Some(1300));
 }
 
 #[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
@@ -611,7 +665,7 @@ async fn ver_y_descargar_con_auditoria(db: PgPool) {
     let (st, h, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(html.contains(
-        "https://video.qawana.app/sitios/site_1/cursos/7/cuestionarios/31/intentos/906/final.mp4?URLPrefix="
+        "https://video.qawana.app/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_8/final.mp4?URLPrefix="
     ));
     assert!(html.contains("KeyName=onvue-key-1"));
     assert_eq!(h["referrer-policy"], "no-referrer");

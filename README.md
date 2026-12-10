@@ -62,7 +62,7 @@ lista | sin_grabacion | fallida`.
 ### Rutas en el bucket
 
 ```
-sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/intentos/<intento>/
+sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/sesiones/<session_id>/
   partes/000001.webm …      partes de 10 s tal como las grabó el teléfono
   final.mp4                 H.264, 480p, sin audio, +faststart
   miniaturas/0001.jpg …     una por minuto
