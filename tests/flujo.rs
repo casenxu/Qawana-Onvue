@@ -721,8 +721,9 @@ async fn ver_y_descargar_con_auditoria(db: PgPool) {
 async fn ver_un_intento_sin_grabacion(db: PgPool) {
     let e = entorno(db);
     let t = e.acceso(Accion::View, 12345, "https://onvue.qawana.app");
-    let (st, _) = e.pedir("GET", &format!("/ver?t={t}"), None, None).await;
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(html.contains("No hay grabación lateral"), "página para el docente");
 }
 
 /// Con ffmpeg real: genera tres partes WebM de 2 s y las une. Se corre en el

@@ -136,8 +136,20 @@ fn pagina(cuerpo: String, cdn: &str) -> Response {
 
 /// `GET /ver?t=<token>` — reproductor con URL del CDN firmada por 5 minutos.
 pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<ConToken>) -> ApiResult<Response> {
-    let (_, g) = entrar(&s, &headers, &q.t, Accion::View).await?;
     let cdn_url = &s.0.cfg.cdn_url;
+    let (_, g) = match entrar(&s, &headers, &q.t, Accion::View).await {
+        Ok(v) => v,
+        // El docente llega desde «Ver» del reporte de Moodle: una página, no un JSON.
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+            let mut r = pagina(
+                "<h1>Grabación lateral</h1><p>No hay grabación lateral para este intento: el estudiante no conectó la segunda cámara.</p>".into(),
+                cdn_url,
+            );
+            *r.status_mut() = StatusCode::NOT_FOUND;
+            return Ok(r);
+        }
+        Err(e) => return Err(e),
+    };
     if g.estado != "lista" {
         return Ok(pagina(
             format!("<h1>Grabación lateral</h1><p>{}</p>", estado_legible(&g.estado)),
