@@ -1,0 +1,19 @@
+[package]
+name = "qawana-license"
+version = "0.1.0"
+description = "Formato de licencias y tokens de sesión de examen firmados con Ed25519 (compartido por el SaaS y la app de escritorio)"
+edition = "2021"
+authors = ["Exducere Online"]
+license = "UNLICENSED"
+
+# Copia del crate de `rust_qawana/crates/qawana-license`: el código fuente es
+# idéntico; sólo cambia este Cargo.toml (no hay workspace aquí).
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
