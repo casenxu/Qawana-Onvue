@@ -241,6 +241,39 @@ paths:
           description: "`attempt_mismatch` o `attempt_taken`"
           content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
 
+  /v1/recordings/{id}/frame:
+    put:
+      tags: [grabación]
+      summary: El teléfono manda la foto del encuadre
+      description: JPEG de hasta 60 000 bytes. Se guarda sólo la última. Requiere el emparejamiento confirmado.
+      security: [{ recordingToken: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+      responses:
+        "204": { description: Guardada }
+        "409":
+          description: "`pairing_unconfirmed`"
+          content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
+        "413": { $ref: "#/components/responses/Problem" }
+        "415": { $ref: "#/components/responses/Problem" }
+    get:
+      tags: [grabación]
+      summary: La app muestra la foto del encuadre al estudiante
+      security: [{ examSession: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: "El JPEG; `X-Frame-Time` = hora del servidor al recibirla."
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
   /v1/recordings/{id}/parts:
     post:
       tags: [grabación]

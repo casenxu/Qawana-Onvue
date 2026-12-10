@@ -264,6 +264,69 @@ pub async fn fijar_intento_grabacion(
     Ok(Json(json!({ "recording_id": g.id, "attempt_id": attempt_id })))
 }
 
+/// Tamaño máximo de la foto del encuadre (nginx deja pasar 64 KiB).
+pub const ENCUADRE_MAX_BYTES: usize = 60_000;
+
+/// `PUT /v1/recordings/{id}/frame` — el teléfono (ya confirmado) manda la foto del encuadre.
+pub async fn guardar_encuadre(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    cuerpo: axum::body::Bytes,
+) -> ApiResult<StatusCode> {
+    let g = grabacion_de_telefono(&s, &headers, id).await?;
+    if cuerpo.len() > ENCUADRE_MAX_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "frame_too_large",
+            format!("máximo {ENCUADRE_MAX_BYTES} bytes"),
+        ));
+    }
+    if !cuerpo.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_type",
+            "sólo image/jpeg",
+        ));
+    }
+    sqlx::query("UPDATE grabaciones SET encuadre = $2, encuadre_en = now() WHERE id = $1")
+        .bind(g.id)
+        .bind(cuerpo.as_ref())
+        .execute(&s.0.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/recordings/{id}/frame` — la app muestra la foto del encuadre al estudiante.
+pub async fn ver_encuadre(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let g = grabacion_de_sesion(&s, &headers, id).await?;
+    let fila: Option<(Option<Vec<u8>>, Option<OffsetDateTime>)> =
+        sqlx::query_as("SELECT encuadre, encuadre_en FROM grabaciones WHERE id = $1")
+            .bind(g.id)
+            .fetch_optional(&s.0.db)
+            .await?;
+    let Some((Some(jpeg), Some(cuando))) = fila else {
+        return Err(ApiError::not_found("la foto del encuadre"));
+    };
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "image/jpeg".to_string()),
+            (axum::http::header::CACHE_CONTROL, "no-store".to_string()),
+            (
+                axum::http::HeaderName::from_static("x-frame-time"),
+                cuando.unix_timestamp().to_string(),
+            ),
+        ],
+        jpeg,
+    )
+        .into_response())
+}
+
 /// `GET /v1/pairings/{id}` — la app consulta si el teléfono ya canjeó.
 pub async fn estado_emparejamiento(
     State(s): State<AppState>,

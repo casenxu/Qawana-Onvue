@@ -58,6 +58,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/pairings/{id}/confirm", post(api::confirmar))
         .route("/v1/recordings/{id}", get(api::estado_grabacion))
         .route("/v1/recordings/{id}/attempt", put(api::fijar_intento_grabacion))
+        .route(
+            "/v1/recordings/{id}/frame",
+            put(api::guardar_encuadre).get(api::ver_encuadre),
+        )
         .route("/v1/recordings/{id}/parts", post(api::pedir_parte))
         .route("/v1/recordings/{id}/parts/{n}/done", post(api::parte_subida))
         .route("/v1/recordings/{id}/finish", post(api::cerrar))

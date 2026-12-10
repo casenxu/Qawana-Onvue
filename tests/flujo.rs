@@ -770,3 +770,52 @@ async fn ffmpeg_real(db: PgPool) {
         .unwrap();
     assert!((5.0..7.0).contains(&dur.unwrap()), "{dur:?}");
 }
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn foto_del_encuadre_del_telefono_a_la_app(db: PgPool) {
+    let e = entorno(db);
+    let (rec, token, sesion) = e.emparejar("exs_20", 2000).await;
+    let uri = format!("/v1/recordings/{rec}/frame");
+    let enviar = |cuerpo: Vec<u8>, tok: String| {
+        let app = e.app.clone();
+        let uri = uri.clone();
+        async move {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header("authorization", format!("Bearer {tok}"))
+                .header("content-type", "image/jpeg")
+                .body(Body::from(cuerpo))
+                .unwrap();
+            app.oneshot(req).await.unwrap().status()
+        }
+    };
+    // Aún no hay foto.
+    let (st, _) = e.pedir("GET", &uri, Some(&sesion), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Sólo JPEG, sólo el teléfono y de tamaño acotado.
+    assert_eq!(
+        enviar(b"no es jpeg".to_vec(), token.clone()).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        enviar(vec![0xFF, 0xD8, 0xFF, 0], sesion.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut grande = vec![0xFF, 0xD8, 0xFF];
+    grande.resize(70_000, 0);
+    assert_eq!(enviar(grande, token.clone()).await, StatusCode::PAYLOAD_TOO_LARGE);
+    let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+    assert_eq!(enviar(jpeg.clone(), token.clone()).await, StatusCode::NO_CONTENT);
+
+    let (st, h, cuerpo) = e.pedir_crudo("GET", &uri, Some(&sesion), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h["content-type"], "image/jpeg");
+    // El cuerpo se lee como texto (con reemplazos), así que sólo se compara el final ASCII.
+    assert!(cuerpo.ends_with("\u{1}\u{2}\u{3}"));
+    assert!(h.contains_key("x-frame-time"));
+    // Otra sesión no la ve.
+    let otra = e.sesion("exs_21", "");
+    let (st, _) = e.pedir("GET", &uri, Some(&otra), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
