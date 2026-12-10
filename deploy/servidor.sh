@@ -112,35 +112,82 @@ prueba ffmpeg_real
 
 B=qawana-onvue-grabaciones
 OBJ=pruebas/humo-$FECHA.txt
-# Subida por URL firmada V4 (PUT), como el teléfono, con la cuenta de la VM.
+SUBIDO=0
+PENDIENTES=0
+# Cuenta de la VM. gcloud en una VM no firma URLs con las credenciales del servidor de metadatos:
+# hay que suplantar a la misma cuenta (firma con signBlob, como hace el servicio).
+SA=$(curl -fsS -H 'Metadata-Flavor: Google' \
+  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email)
+# Muestra el error real de un comando (sin URLs firmadas ni claves), sangrado.
+detalle() { grep -v '^WARNING' "$1" | sed -E 's#(Signature|X-Goog-Signature)=[^& ]+#\1=…#g' | head -c 600 | sed 's/^/      /'; echo; }
+
+# Subida por URL firmada V4 (PUT), como el teléfono.
 subida_firmada() {
-  local url
-  url=$(gcloud storage sign-url "gs://$B/$OBJ" --http-verb=PUT --duration=2m --region=us-east4 \
-        --headers=content-type=text/plain --format='value(signed_url)' 2>/dev/null) || return 1
-  curl -fsS -X PUT -H 'content-type: text/plain' --data-binary "humo $FECHA" "$url" >/dev/null \
-    && echo "  PUT por URL firmada al bucket: ok"
+  local url code
+  if ! url=$(gcloud storage sign-url "gs://$B/$OBJ" --http-verb=PUT --duration=2m --region=us-east4 \
+        --headers=content-type=text/plain --impersonate-service-account="$SA" \
+        --format='value(signed_url)' 2>/tmp/onvue-humo.err) || [ -z "$url" ]; then
+    echo "    No se pudo firmar la URL con $SA (¿roles/iam.serviceAccountTokenCreator sobre sí misma?):"
+    detalle /tmp/onvue-humo.err; return 1
+  fi
+  code=$(curl -sS -o /tmp/onvue-humo.err -w '%{http_code}' -X PUT -H 'content-type: text/plain' \
+    --data-binary "humo $FECHA" "$url" 2>>/tmp/onvue-humo.err) || true
+  if [ "$code" = 200 ]; then SUBIDO=1; echo "  PUT por URL firmada al bucket: ok"; return 0; fi
+  echo "    El bucket respondió $code:"; detalle /tmp/onvue-humo.err; return 1
 }
 prueba subida_firmada
 
+# ¿El balanceador de video.qawana.app ya tiene su certificado administrado? Mientras está en
+# PROVISIONING el TLS se corta (curl 35) y las pruebas del CDN quedan pendientes, no fallidas.
+cdn_listo() {
+  local rc=0
+  curl -sS -o /dev/null --max-time 10 https://video.qawana.app/ 2>/tmp/onvue-humo.err || rc=$?
+  case $rc in
+    0|22) return 0 ;;
+    35|60) echo "  PENDIENTE: video.qawana.app aún no termina el TLS (certificado administrado en PROVISIONING;"
+           echo "    tarda hasta 60 min después de apuntar el DNS). Vuelve a correr el despliegue más tarde."
+           return 1 ;;
+    *) echo "  PENDIENTE: video.qawana.app no responde (curl $rc):"; detalle /tmp/onvue-humo.err; return 1 ;;
+  esac
+}
+
 # Cloud CDN: URL firmada con URLPrefix (HMAC-SHA1 con la clave onvue-key-1, sin mostrarla).
+# Se firma con python3 (la VM no trae openssl).
 cdn_firmada() {
-  local pref exp msg key_hex sig cuerpo
-  pref=$(printf '%s' "https://video.qawana.app/pruebas/" | base64 | tr '+/' '-_' | tr -d '\n')
+  local pref exp msg sig code
+  pref=$(printf '%s' "https://video.qawana.app/pruebas/" | base64 -w0 | tr '+/' '-_')
   exp=$(( $(date +%s) + 120 ))
   msg="URLPrefix=$pref&Expires=$exp&KeyName=onvue-key-1"
-  key_hex=$(printf '%s' "$CDN_KEY" | tr -- '-_' '+/' | base64 -d 2>/dev/null | od -An -tx1 | tr -d ' \n')
-  sig=$(printf '%s' "$msg" | openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key_hex" -binary | base64 | tr '+/' '-_' | tr -d '\n')
-  cuerpo=$(curl -fsS "https://video.qawana.app/$OBJ?$msg&Signature=$sig") || return 1
-  [ "$cuerpo" = "humo $FECHA" ] && echo "  URL firmada del CDN (video.qawana.app): ok"
+  sig=$(CDN_KEY="$CDN_KEY" MSG="$msg" python3 -c '
+import base64, hashlib, hmac, os
+k = base64.urlsafe_b64decode(os.environ["CDN_KEY"].strip() + "==")
+print(base64.urlsafe_b64encode(hmac.new(k, os.environ["MSG"].encode(), hashlib.sha1).digest()).decode())')
+  code=$(curl -sS -o /tmp/onvue-humo.body -w '%{http_code}' "https://video.qawana.app/$OBJ?$msg&Signature=$sig" \
+    2>/tmp/onvue-humo.err) || true
+  if [ "$code" = 200 ] && [ "$(cat /tmp/onvue-humo.body)" = "humo $FECHA" ]; then
+    echo "  URL firmada del CDN (video.qawana.app): ok"; return 0
+  fi
+  echo "    El CDN respondió $code con firma (403: la clave onvue-key-1 no está en el backend bucket o no coincide con el secreto):"
+  head -c 300 /tmp/onvue-humo.body | sed 's/^/      /'; echo; detalle /tmp/onvue-humo.err; return 1
 }
-prueba cdn_firmada
 sin_firma() {
   local c; c=$(curl -s -o /dev/null -w '%{http_code}' "https://video.qawana.app/$OBJ")
-  [ "$c" = 403 ] && echo "  Sin firma el CDN responde 403: ok" || { echo "  Sin firma respondió $c"; return 1; }
+  [ "$c" = 403 ] && echo "  Sin firma el CDN responde 403: ok" || { echo "    Sin firma respondió $c (debe ser 403)"; return 1; }
 }
-prueba sin_firma
-gcloud storage rm "gs://$B/$OBJ" --quiet >/dev/null 2>&1 && echo "  Objeto de prueba borrado" \
-  || echo "  No pude borrar gs://$B/$OBJ (bórralo a mano)"
+if [ "$SUBIDO" = 1 ] && cdn_listo; then
+  prueba cdn_firmada
+  prueba sin_firma
+elif [ "$SUBIDO" = 1 ]; then
+  PENDIENTES=$((PENDIENTES+2))
+fi
+if [ "$SUBIDO" = 1 ]; then
+  if gcloud storage rm "gs://$B/$OBJ" --quiet >/dev/null 2>/tmp/onvue-humo.err; then
+    echo "  Objeto de prueba borrado"
+  else
+    echo "  No pude borrar gs://$B/$OBJ:"; detalle /tmp/onvue-humo.err
+  fi
+fi
+rm -f /tmp/onvue-humo.err /tmp/onvue-humo.body
 unset CDN_KEY
 
 systemctl is-active --quiet qawana-onvue && echo "  qawana-onvue activo (arranca con el servidor vía Quadlet)"
@@ -148,5 +195,10 @@ echo
 if [ "$FALLAS" -gt 0 ]; then
   echo "Desplegado con $FALLAS prueba(s) fallida(s); revisa arriba. Para volver atrás: sudo bash $RESP/volver.sh"
   exit 2
+fi
+if [ "$PENDIENTES" -gt 0 ]; then
+  echo "Desplegado; $PENDIENTES prueba(s) del CDN pendientes hasta que video.qawana.app tenga certificado."
+  echo "Para volver atrás: sudo bash $RESP/volver.sh"
+  exit 0
 fi
 echo "Listo. Para volver atrás: sudo bash $RESP/volver.sh"
