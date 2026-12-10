@@ -141,7 +141,9 @@ secretos de Secret Manager sin mostrarlos, Quadlet, nginx y pruebas de humo).
   Nearline a 30, borrado a 1 año), retención legal.
 - **SaaS:** estado por intento para Moodle (`docs/token-acceso-saas.md`). El token
   `recording_access` y los ids en `exam_session` ya están (SaaS `c40a1ba`).
-- **Plugin de Moodle:** bandera `second_camera` en la política del cuestionario (la app
-  ya la lee, apagada por defecto), columna, capacidades y rol. Teléfono
+- **Plugin de Moodle:** hecho en 0.9.0 (monorepo, sin publicar): `second_camera`
+  (`off` | `recommended` | `required`), capacidades `viewrecordings` y `downloadrecordings`, rol
+  «Revisor Qawana» y columna «Grabación lateral» (Ver / Descargar). El estado por intento no se
+  muestra en la columna: lo muestra `/ver` al abrirla. Teléfono
   (`apps/registro-movil/src/segunda/`) y app (`screens/SegundaCamara.jsx`) ya están en el monorepo.
 - Marca de agua en los metadatos del MP4 descargado (hoy sólo en el nombre).
