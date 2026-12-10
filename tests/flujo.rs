@@ -1,0 +1,663 @@
+//! Pruebas de punta a punta contra PostgreSQL (cada prueba tiene su base,
+//! creada por `sqlx::test` con `DATABASE_URL`) y un bucket simulado en disco.
+//! ffmpeg se reemplaza por un script; la prueba con ffmpeg real está marcada
+//! `#[ignore]` y se corre en el servidor.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use ed25519_dalek::SigningKey;
+use http_body_util::BodyExt;
+use qawana_license::ExamSessionClaims;
+use qawana_onvue::acceso::{Accion, RecordingAccessClaims};
+use qawana_onvue::config::Config;
+use qawana_onvue::gcs::{Almacen, UrlSubida};
+use qawana_onvue::{router, unix_now, AppState};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+// ---------------------------------------------------------------------------
+// Bucket simulado
+// ---------------------------------------------------------------------------
+
+struct BucketLocal(PathBuf);
+
+impl BucketLocal {
+    fn ruta(&self, objeto: &str) -> PathBuf {
+        self.0.join(objeto)
+    }
+    /// Lo que haría el teléfono con la URL firmada.
+    fn poner(&self, objeto: &str, datos: &[u8]) {
+        let p = self.ruta(objeto);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, datos).unwrap();
+    }
+}
+
+#[async_trait]
+impl Almacen for BucketLocal {
+    async fn firmar_put(&self, objeto: &str, tipo: &str, max: i64, ttl: i64, now: i64) -> Result<UrlSubida, String> {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("content-type".into(), tipo.into());
+        headers.insert("x-goog-content-length-range".into(), format!("0,{max}"));
+        Ok(UrlSubida {
+            url: format!("https://storage.googleapis.com/b/{objeto}?X-Goog-Signature=prueba"),
+            method: "PUT",
+            headers,
+            expires_at: now + ttl,
+        })
+    }
+    async fn tamano(&self, objeto: &str) -> Result<Option<i64>, String> {
+        Ok(std::fs::metadata(self.ruta(objeto)).ok().map(|m| m.len() as i64))
+    }
+    async fn descargar(&self, objeto: &str, destino: &Path) -> Result<(), String> {
+        std::fs::copy(self.ruta(objeto), destino)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    async fn subir(&self, origen: &Path, objeto: &str, _tipo: &str) -> Result<(), String> {
+        let p = self.ruta(objeto);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::copy(origen, p).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entorno
+// ---------------------------------------------------------------------------
+
+struct Entorno {
+    app: axum::Router,
+    state: AppState,
+    clave: SigningKey,
+    bucket: Arc<BucketLocal>,
+    _tmp: TempDir,
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// ffmpeg y ffprobe falsos: unen las partes con `cat` y crean una miniatura.
+fn ffmpeg_falso(dir: &Path) -> String {
+    let ffmpeg = dir.join("ffmpeg");
+    std::fs::write(
+        &ffmpeg,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *lista.txt*) sed -e \"s/^file '//\" -e \"s/'$//\" lista.txt | xargs cat > final.mp4 ;;\n\
+           *) mkdir -p miniaturas && printf jpg > miniaturas/0001.jpg && printf jpg > miniaturas/0002.jpg ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("ffprobe"), "#!/bin/sh\necho 30.5\n").unwrap();
+    for f in ["ffmpeg", "ffprobe"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ffmpeg.to_string_lossy().into_owned()
+}
+
+fn entorno(db: PgPool) -> Entorno {
+    let tmp = std::env::temp_dir().join(format!("onvue-prueba-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("bin")).unwrap();
+    let clave = SigningKey::from_bytes(&[9; 32]);
+    let cfg = Config {
+        saas_keys: vec![clave.verifying_key()],
+        cdn_key: qawana_onvue::config::decode_cdn_key("nZtRohdNF9m3cKM24IcK4w==").unwrap(),
+        work_dir: tmp.join("trabajo").to_string_lossy().into_owned(),
+        ffmpeg: ffmpeg_falso(&tmp.join("bin")),
+        ..Config::defaults()
+    };
+    let bucket = Arc::new(BucketLocal(tmp.join("bucket")));
+    let state = AppState::new(cfg, db, bucket.clone());
+    Entorno {
+        app: router(state.clone()),
+        state,
+        clave,
+        bucket,
+        _tmp: TempDir(tmp),
+    }
+}
+
+impl Entorno {
+    fn sesion(&self, session_id: &str, attempt_url: &str) -> String {
+        let now = unix_now();
+        qawana_license::sign(
+            &ExamSessionClaims {
+                typ: "exam_session".into(),
+                kid: qawana_license::key_id(&self.clave.verifying_key()),
+                session_id: session_id.into(),
+                institution_id: "inst_1".into(),
+                site_id: "site_1".into(),
+                moodle_user_id: 42,
+                quiz_id: 5,
+                attempt_url: attempt_url.into(),
+                iat: now,
+                exp: now + 3600,
+            },
+            &self.clave,
+        )
+    }
+
+    fn acceso(&self, accion: Accion, attempt_id: i64, aud: &str) -> String {
+        let now = unix_now();
+        qawana_license::sign(
+            &RecordingAccessClaims {
+                typ: "recording_access".into(),
+                kid: qawana_license::key_id(&self.clave.verifying_key()),
+                jti: uuid::Uuid::new_v4().to_string(),
+                aud: aud.into(),
+                site_id: "site_1".into(),
+                institution_id: "inst_1".into(),
+                attempt_id,
+                moodle_user_id: 77,
+                panel_user: None,
+                action: accion,
+                iat: now,
+                exp: now + 60,
+            },
+            &self.clave,
+        )
+    }
+
+    async fn pedir(&self, metodo: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let (st, _, texto) = self.pedir_crudo(metodo, uri, token, body).await;
+        (st, serde_json::from_str(&texto).unwrap_or(Value::String(texto)))
+    }
+
+    async fn pedir_crudo(
+        &self,
+        metodo: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let mut r = Request::builder()
+            .method(metodo)
+            .uri(uri)
+            .header("x-real-ip", "203.0.113.5");
+        if let Some(t) = token {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => r
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => r.body(Body::empty()).unwrap(),
+        };
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let st = res.status();
+        let h = res.headers().clone();
+        let b = res.into_body().collect().await.unwrap().to_bytes();
+        (st, h, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// Empareja un teléfono y devuelve (recording_id, token de grabación, token de sesión).
+    async fn emparejar(&self, session_id: &str, attempt_id: i64) -> (String, String, String) {
+        let sesion = self.sesion(
+            session_id,
+            &format!("https://espe.qawana.app/mod/quiz/attempt.php?attempt={attempt_id}&cmid=31"),
+        );
+        let (st, p) = self
+            .pedir(
+                "POST",
+                "/v1/pairings",
+                Some(&sesion),
+                Some(json!({"course_id": 7, "cmid": 31, "attempt_id": attempt_id})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{p}");
+        let (st, c) = self
+            .pedir(
+                "POST",
+                "/v1/pairings/claim",
+                None,
+                Some(json!({"token": p["qr_token"]})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{c}");
+        let uri = format!("/v1/pairings/{}/confirm", p["pairing_id"].as_str().unwrap());
+        let (st, _) = self
+            .pedir(
+                "POST",
+                &uri,
+                Some(&sesion),
+                Some(json!({"number": c["confirmation_number"]})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        (
+            c["recording_id"].as_str().unwrap().into(),
+            c["recording_token"].as_str().unwrap().into(),
+            sesion,
+        )
+    }
+
+    /// Sube una parte como el teléfono: pide la URL, "sube" y avisa.
+    async fn subir_parte(&self, rec: &str, token: &str, n: i32, datos: &[u8]) {
+        let (st, u) = self
+            .pedir(
+                "POST",
+                &format!("/v1/recordings/{rec}/parts"),
+                Some(token),
+                Some(json!({"n": n, "content_type": "video/webm;codecs=vp8", "bytes": datos.len()})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{u}");
+        assert_eq!(u["headers"]["content-type"], "video/webm");
+        self.bucket.poner(u["object"].as_str().unwrap(), datos);
+        let sha = hex::encode(Sha256::digest(datos));
+        let (st, d) = self
+            .pedir(
+                "POST",
+                &format!("/v1/recordings/{rec}/parts/{n}/done"),
+                Some(token),
+                Some(json!({"sha256": sha})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{d}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pruebas
+// ---------------------------------------------------------------------------
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn salud_responde_ok(db: PgPool) {
+    let e = entorno(db);
+    let (st, _, b) = e.pedir_crudo("GET", "/salud", None, None).await;
+    assert_eq!((st, b.as_str()), (StatusCode::OK, "ok"));
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn flujo_completo_hasta_el_mp4(db: PgPool) {
+    let e = entorno(db.clone());
+    let (rec, token, sesion) = e.emparejar("exs_1", 900).await;
+
+    e.subir_parte(&rec, &token, 1, b"parte-1").await;
+    e.subir_parte(&rec, &token, 2, b"parte-2").await;
+    e.subir_parte(&rec, &token, 3, b"parte-3").await;
+
+    // Repetir el aviso con el mismo hash es idempotente; otra parte igual no.
+    let sha = hex::encode(Sha256::digest(b"parte-1"));
+    let (st, _) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts/1/done"),
+            Some(&token),
+            Some(json!({"sha256": sha})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, err) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts"),
+            Some(&token),
+            Some(json!({"n": 1, "content_type": "video/webm", "bytes": 10})),
+        )
+        .await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::CONFLICT, Some("part_already_uploaded"))
+    );
+
+    let (st, f) = e
+        .pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&sesion), None)
+        .await;
+    assert_eq!((st, f["status"].as_str()), (StatusCode::OK, Some("cerrando")));
+
+    let id = uuid::Uuid::parse_str(&rec).unwrap();
+    assert_eq!(
+        qawana_onvue::union::procesar_ya(&e.state, id).await.as_deref(),
+        Some("lista")
+    );
+
+    let carpeta = "sitios/site_1/cursos/7/cuestionarios/31/intentos/900";
+    let final_mp4 = std::fs::read(e.bucket.ruta(&format!("{carpeta}/final.mp4"))).unwrap();
+    assert_eq!(final_mp4, b"parte-1parte-2parte-3");
+    let m: Value =
+        serde_json::from_slice(&std::fs::read(e.bucket.ruta(&format!("{carpeta}/manifiesto.json"))).unwrap()).unwrap();
+    assert_eq!(m["partes"].as_array().unwrap().len(), 3);
+    assert_eq!(m["final"]["sha256"], hex::encode(Sha256::digest(&final_mp4)));
+    assert_eq!(m["final"]["duracion_seg"], 30.5);
+    assert_eq!(m["miniaturas"].as_array().unwrap().len(), 2);
+    assert_eq!(m["moodle_user_id"], 42);
+    assert!(e.bucket.ruta(&format!("{carpeta}/miniaturas/0002.jpg")).exists());
+
+    let (st, g) = e
+        .pedir("GET", &format!("/v1/recordings/{rec}"), Some(&sesion), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g["status"], "lista");
+    assert_eq!(g["parts_uploaded"], 3);
+    assert_eq!(g["gaps"], json!([]));
+
+    // Cerrada: ya no se aceptan partes.
+    let (st, _) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts"),
+            Some(&token),
+            Some(json!({"n": 4, "content_type": "video/mp4", "bytes": 10})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn huecos_cuando_faltan_partes(db: PgPool) {
+    let e = entorno(db);
+    let (rec, token, sesion) = e.emparejar("exs_2", 901).await;
+    for n in [1, 2, 5] {
+        e.subir_parte(&rec, &token, n, format!("p{n}").as_bytes()).await;
+    }
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    let id = uuid::Uuid::parse_str(&rec).unwrap();
+    assert_eq!(
+        qawana_onvue::union::procesar_ya(&e.state, id).await.as_deref(),
+        Some("lista")
+    );
+    let (_, g) = e
+        .pedir("GET", &format!("/v1/recordings/{rec}"), Some(&sesion), None)
+        .await;
+    let huecos = g["gaps"].as_array().unwrap();
+    assert_eq!(huecos.len(), 1);
+    assert_eq!(huecos[0]["tipo"], "sin_video");
+    assert_eq!(huecos[0]["partes"], json!([3, 4]));
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn sin_partes_queda_sin_grabacion(db: PgPool) {
+    let e = entorno(db);
+    let (rec, _, sesion) = e.emparejar("exs_3", 902).await;
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&sesion), None)
+        .await;
+    let id = uuid::Uuid::parse_str(&rec).unwrap();
+    assert_eq!(
+        qawana_onvue::union::procesar_ya(&e.state, id).await.as_deref(),
+        Some("sin_grabacion")
+    );
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn emparejamiento_por_codigo_de_un_solo_uso(db: PgPool) {
+    let e = entorno(db);
+    let sesion = e.sesion("exs_4", "");
+    let (_, p) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 903})),
+        )
+        .await;
+    assert!(p["qr_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://mobile.qawana.app/segunda-camara#t="));
+    let codigo = p["code"].as_str().unwrap().to_lowercase().replace('-', " ");
+    let (st, c) = e
+        .pedir("POST", "/v1/pairings/claim", None, Some(json!({"code": codigo})))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["confirmation_number"].as_str().unwrap().len(), 4);
+    // El QR del mismo emparejamiento ya no sirve.
+    let (st, _) = e
+        .pedir(
+            "POST",
+            "/v1/pairings/claim",
+            None,
+            Some(json!({"token": p["qr_token"]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::GONE);
+
+    let uri = format!("/v1/pairings/{}", p["pairing_id"].as_str().unwrap());
+    let (_, est) = e.pedir("GET", &uri, Some(&sesion), None).await;
+    assert_eq!(est["status"], "canjeado");
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn sin_confirmar_no_se_sube_y_el_numero_tiene_limite(db: PgPool) {
+    let e = entorno(db);
+    let sesion = e.sesion("exs_5", "");
+    let (_, p) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 904})),
+        )
+        .await;
+    let (_, c) = e
+        .pedir(
+            "POST",
+            "/v1/pairings/claim",
+            None,
+            Some(json!({"token": p["qr_token"]})),
+        )
+        .await;
+    let rec = c["recording_id"].as_str().unwrap();
+    let token = c["recording_token"].as_str().unwrap();
+    let (st, err) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts"),
+            Some(token),
+            Some(json!({"n": 1, "content_type": "video/mp4", "bytes": 10})),
+        )
+        .await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::CONFLICT, Some("pairing_unconfirmed"))
+    );
+
+    let correcto: u32 = c["confirmation_number"].as_str().unwrap().parse().unwrap();
+    let malo = format!("{:04}", (correcto + 1) % 10_000);
+    let uri = format!("/v1/pairings/{}/confirm", p["pairing_id"].as_str().unwrap());
+    for _ in 0..4 {
+        let (st, _) = e
+            .pedir("POST", &uri, Some(&sesion), Some(json!({"number": malo})))
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (st, err) = e
+        .pedir("POST", &uri, Some(&sesion), Some(json!({"number": malo})))
+        .await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::CONFLICT, Some("pairing_cancelled"))
+    );
+    let (st, _) = e
+        .pedir(
+            "POST",
+            &uri,
+            Some(&sesion),
+            Some(json!({"number": c["confirmation_number"]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn otra_sesion_no_puede_confirmar_ni_ver(db: PgPool) {
+    let e = entorno(db);
+    let (rec, _, _) = e.emparejar("exs_6", 905).await;
+    let ajena = e.sesion("exs_otra", "");
+    let (st, _) = e
+        .pedir("GET", &format!("/v1/recordings/{rec}"), Some(&ajena), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = e
+        .pedir("GET", &format!("/v1/recordings/{rec}"), Some("qw1.basura.x"), None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn el_intento_debe_coincidir_con_la_sesion(db: PgPool) {
+    let e = entorno(db);
+    let sesion = e.sesion(
+        "exs_7",
+        "https://espe.qawana.app/mod/quiz/attempt.php?attempt=1000&cmid=31",
+    );
+    let (st, _) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 999})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn limite_de_canjes_fallidos(db: PgPool) {
+    let e = entorno(db);
+    for _ in 0..20 {
+        let (st, _) = e
+            .pedir("POST", "/v1/pairings/claim", None, Some(json!({"code": "AAAA-BBBB"})))
+            .await;
+        assert_eq!(st, StatusCode::GONE);
+    }
+    let (st, _) = e
+        .pedir("POST", "/v1/pairings/claim", None, Some(json!({"code": "AAAA-BBBB"})))
+        .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn ver_y_descargar_con_auditoria(db: PgPool) {
+    let e = entorno(db.clone());
+    let (rec, token, _) = e.emparejar("exs_8", 906).await;
+    e.subir_parte(&rec, &token, 1, b"video").await;
+
+    // Antes de estar lista, /ver explica el estado.
+    let t = e.acceso(Accion::View, 906, "https://onvue.qawana.app");
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("en curso"), "{html}");
+
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    qawana_onvue::union::procesar_ya(&e.state, uuid::Uuid::parse_str(&rec).unwrap()).await;
+
+    let t = e.acceso(Accion::View, 906, "https://onvue.qawana.app/");
+    let (st, h, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains(
+        "https://video.qawana.app/sitios/site_1/cursos/7/cuestionarios/31/intentos/906/final.mp4?URLPrefix="
+    ));
+    assert!(html.contains("KeyName=onvue-key-1"));
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["cache-control"], "no-store");
+    // Un solo uso.
+    let (st, err) = e.pedir("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("token_used"))
+    );
+
+    // Un token de vista no sirve para descargar.
+    let t = e.acceso(Accion::View, 906, "https://onvue.qawana.app");
+    let (st, _) = e.pedir("GET", &format!("/descargar?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Un token para otro servicio tampoco.
+    let t = e.acceso(Accion::Download, 906, "https://otro.qawana.app");
+    let (st, _) = e.pedir("GET", &format!("/descargar?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let t = e.acceso(Accion::Download, 906, "https://onvue.qawana.app");
+    let (st, h, _) = e.pedir_crudo("GET", &format!("/descargar?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::FOUND);
+    let loc = h["location"].to_str().unwrap();
+    assert!(
+        loc.contains(
+            "final.mp4?response-content-disposition=attachment%3B%20filename%3D%22qawana-site_1-intento906-u77-"
+        ),
+        "{loc}"
+    );
+    assert!(loc.contains("&URLPrefix="));
+
+    let filas: Vec<(String, i64, Option<String>)> =
+        sqlx::query_as("SELECT accion, moodle_user_id, ip FROM auditoria ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        filas,
+        vec![
+            ("view".into(), 77, Some("203.0.113.5".into())),
+            ("view".into(), 77, Some("203.0.113.5".into())),
+            ("download".into(), 77, Some("203.0.113.5".into())),
+        ]
+    );
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn ver_un_intento_sin_grabacion(db: PgPool) {
+    let e = entorno(db);
+    let t = e.acceso(Accion::View, 12345, "https://onvue.qawana.app");
+    let (st, _) = e.pedir("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// Con ffmpeg real: genera tres partes WebM de 2 s y las une. Se corre en el
+/// servidor con `cargo test -- --ignored ffmpeg_real`.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+#[ignore = "necesita ffmpeg y ffprobe instalados"]
+async fn ffmpeg_real(db: PgPool) {
+    let mut e = entorno(db.clone());
+    let mut cfg = e.state.0.cfg.clone();
+    cfg.ffmpeg = "ffmpeg".into();
+    e.state = AppState::new(cfg, db, e.bucket.clone());
+    e.app = router(e.state.clone());
+    let (rec, token, _) = e.emparejar("exs_ff", 907).await;
+    let tmp = std::env::temp_dir().join(format!("onvue-ff-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for n in 1..=3 {
+        let salida = tmp.join(format!("{n}.webm"));
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x360:rate=15",
+                "-t",
+                "2",
+            ])
+            .args(["-c:v", "libvpx", "-b:v", "300k"])
+            .arg(&salida)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        e.subir_parte(&rec, &token, n, &std::fs::read(&salida).unwrap()).await;
+    }
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    let estado = qawana_onvue::union::procesar_ya(&e.state, uuid::Uuid::parse_str(&rec).unwrap()).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(estado.as_deref(), Some("lista"));
+    let (dur,): (Option<f64>,) = sqlx::query_as("SELECT duracion_seg FROM grabaciones")
+        .fetch_one(&e.state.0.db)
+        .await
+        .unwrap();
+    assert!((5.0..7.0).contains(&dur.unwrap()), "{dur:?}");
+}
