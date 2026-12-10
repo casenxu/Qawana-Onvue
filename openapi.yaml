@@ -287,6 +287,10 @@ paths:
                     examples: [{ content-type: video/webm, x-goog-content-length-range: "0,612345" }]
                   expires_at: { type: integer }
                   part_time: { type: integer }
+                  recording_status:
+                    type: string
+                    enum: [grabando, cerrando]
+                    description: "Con `cerrando` (la app llamó a finish) el teléfono deja de grabar y sólo sube lo que le falta."
                   server_time: { type: integer }
         "409":
           description: "`pairing_unconfirmed`, `recording_closed` o `part_already_uploaded`"

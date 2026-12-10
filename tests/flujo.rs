@@ -255,6 +255,10 @@ impl Entorno {
             .await;
         assert_eq!(st, StatusCode::OK, "{u}");
         assert_eq!(u["headers"]["content-type"], "video/webm");
+        assert!(
+            matches!(u["recording_status"].as_str(), Some("grabando" | "cerrando")),
+            "{u}"
+        );
         self.bucket.poner(u["object"].as_str().unwrap(), datos);
         let sha = hex::encode(Sha256::digest(datos));
         let (st, d) = self

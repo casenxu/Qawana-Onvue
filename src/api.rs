@@ -519,6 +519,8 @@ pub async fn pedir_parte(
         "headers": url.headers,
         "expires_at": url.expires_at,
         "part_time": ts(pedida),
+        // El teléfono deja de grabar cuando ve `cerrando` (la app terminó el examen).
+        "recording_status": g.estado,
         "server_time": now,
     })))
 }
