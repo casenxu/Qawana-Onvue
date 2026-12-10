@@ -1,7 +1,7 @@
 # Unidad Quadlet de ejemplo (podman + systemd), como el Dashboard.
 # Copiar a /etc/containers/systemd/qawana-onvue.container y luego:
 #   systemctl daemon-reload && systemctl start qawana-onvue
-# Todavía NO desplegado.
+# Lo instala deploy/servidor.sh.
 [Unit]
 Description=Qawana: servicio de grabaciones de la segunda cámara
 Wants=network-online.target
