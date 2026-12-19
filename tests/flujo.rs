@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use qawana_license::ExamSessionClaims;
-use qawana_onvue::acceso::{Accion, RecordingAccessClaims};
+use qawana_onvue::acceso::{Accion, Fuente, RecordingAccessClaims};
 use qawana_onvue::config::Config;
 use qawana_onvue::gcs::{Almacen, UrlSubida};
 use qawana_onvue::{router, unix_now, AppState};
@@ -64,6 +64,10 @@ impl Almacen for BucketLocal {
         let p = self.ruta(objeto);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::copy(origen, p).map(|_| ()).map_err(|e| e.to_string())
+    }
+    async fn borrar(&self, objeto: &str) -> Result<(), String> {
+        let _ = std::fs::remove_file(self.ruta(objeto));
+        Ok(())
     }
 }
 
@@ -149,6 +153,10 @@ impl Entorno {
     }
 
     fn acceso(&self, accion: Accion, attempt_id: i64, aud: &str) -> String {
+        self.acceso_de(accion, attempt_id, aud, Fuente::Phone)
+    }
+
+    fn acceso_de(&self, accion: Accion, attempt_id: i64, aud: &str, source: Fuente) -> String {
         let now = unix_now();
         qawana_license::sign(
             &RecordingAccessClaims {
@@ -162,6 +170,7 @@ impl Entorno {
                 moodle_user_id: 77,
                 panel_user: None,
                 action: accion,
+                source,
                 iat: now,
                 exp: now + 60,
             },
@@ -245,16 +254,21 @@ impl Entorno {
 
     /// Sube una parte como el teléfono: pide la URL, "sube" y avisa.
     async fn subir_parte(&self, rec: &str, token: &str, n: i32, datos: &[u8]) {
+        self.subir_parte_tipo(rec, token, n, datos, "video/webm;codecs=vp8")
+            .await
+    }
+
+    async fn subir_parte_tipo(&self, rec: &str, token: &str, n: i32, datos: &[u8], tipo: &str) {
         let (st, u) = self
             .pedir(
                 "POST",
                 &format!("/v1/recordings/{rec}/parts"),
                 Some(token),
-                Some(json!({"n": n, "content_type": "video/webm;codecs=vp8", "bytes": datos.len()})),
+                Some(json!({"n": n, "content_type": tipo, "bytes": datos.len()})),
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{u}");
-        assert_eq!(u["headers"]["content-type"], "video/webm");
+        assert_eq!(u["headers"]["content-type"], tipo.split(';').next().unwrap());
         assert!(
             matches!(u["recording_status"].as_str(), Some("grabando" | "cerrando")),
             "{u}"
@@ -819,4 +833,265 @@ async fn foto_del_encuadre_del_telefono_a_la_app(db: PgPool) {
     let otra = e.sesion("exs_21", "");
     let (st, _) = e.pedir("GET", &uri, Some(&otra), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+/// Perfil Laboratorio (Casen, 2026-12-18): la app de escritorio graba todo el examen con su
+/// propio token, sin teléfono; el video queda debajo de `escritorio/`, las partes se borran al
+/// unir, vence a los 30 días y se ve y descarga con un token `source: desktop`.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn grabacion_del_computador_para_laboratorio(db: PgPool) {
+    let e = entorno(db.clone());
+    let sesion = e.sesion("exs_lab", "https://espe.qawana.app/mod/quiz/view.php?id=31");
+
+    // Sin token de sesión, no.
+    let (st, _) = e
+        .pedir(
+            "POST",
+            "/v1/recordings",
+            None,
+            Some(json!({"course_id": 7, "cmid": 31})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, r) = e
+        .pedir(
+            "POST",
+            "/v1/recordings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    assert_eq!(r["next_part"], 1);
+    assert_eq!(r["retention_days"], 30);
+    let rec = r["recording_id"].as_str().unwrap().to_string();
+    let token = r["recording_token"].as_str().unwrap().to_string();
+    assert!(
+        r["token_expires_at"].as_i64().unwrap() - unix_now() > 11 * 3600,
+        "12 h para subir lo pendiente"
+    );
+
+    e.subir_parte_tipo(&rec, &token, 1, b"escritorio-1", "video/mp4;codecs=avc1,mp4a.40.2")
+        .await;
+    e.subir_parte_tipo(&rec, &token, 2, b"escritorio-2", "video/mp4").await;
+
+    // La app se reinicia: misma grabación, sigue en la parte 3 y el token viejo deja de valer.
+    let (st, r2) = e
+        .pedir(
+            "POST",
+            "/v1/recordings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r2}");
+    assert_eq!(r2["recording_id"], rec.as_str());
+    assert_eq!(r2["next_part"], 3);
+    let token2 = r2["recording_token"].as_str().unwrap().to_string();
+    let (st, _) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts"),
+            Some(&token),
+            Some(json!({"n": 3, "content_type": "video/mp4", "bytes": 5})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    e.subir_parte_tipo(&rec, &token2, 3, b"escritorio-3", "video/mp4").await;
+
+    // El intento llega al empezar el examen.
+    let (st, _) = e
+        .pedir(
+            "PUT",
+            &format!("/v1/recordings/{rec}/attempt"),
+            Some(&sesion),
+            Some(json!({"attempt_id": 950})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // La segunda cámara de la misma sesión es otra grabación.
+    let (st, p) = e
+        .pedir(
+            "POST",
+            "/v1/pairings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 950})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{p}");
+    assert_ne!(p["recording_id"], rec.as_str());
+
+    // Cierra con su token de grabación (el de sesión puede haber vencido).
+    let (st, f) = e
+        .pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token2), None)
+        .await;
+    assert_eq!((st, f["status"].as_str()), (StatusCode::OK, Some("cerrando")));
+    let id = uuid::Uuid::parse_str(&rec).unwrap();
+    assert_eq!(
+        qawana_onvue::union::procesar_ya(&e.state, id).await.as_deref(),
+        Some("lista")
+    );
+
+    let carpeta = "escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_lab";
+    let final_mp4 = std::fs::read(e.bucket.ruta(&format!("{carpeta}/final.mp4"))).unwrap();
+    assert_eq!(final_mp4, b"escritorio-1escritorio-2escritorio-3");
+    assert!(
+        !e.bucket.ruta(&format!("{carpeta}/partes/000001.mp4")).exists(),
+        "partes borradas"
+    );
+    let m: Value =
+        serde_json::from_slice(&std::fs::read(e.bucket.ruta(&format!("{carpeta}/manifiesto.json"))).unwrap()).unwrap();
+    assert_eq!(
+        (m["fuente"].as_str(), m["con_audio"].as_bool()),
+        (Some("escritorio"), Some(true))
+    );
+    assert_eq!(m["partes"].as_array().unwrap().len(), 3);
+
+    let (vence, dias): (Option<time::OffsetDateTime>, Option<i32>) =
+        sqlx::query_as("SELECT vence_en, retencion_dias FROM grabaciones WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(dias, Some(30));
+    let dias_reales = (vence.unwrap().unix_timestamp() - unix_now()) as f64 / 86_400.0;
+    assert!((29.9..=30.1).contains(&dias_reales), "{dias_reales}");
+
+    // El token del teléfono (sin `source`) no abre la grabación del computador.
+    let t = e.acceso(Accion::View, 950, "https://onvue.qawana.app");
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        html.contains("no está disponible") || html.contains("Grabación lateral"),
+        "{html}"
+    );
+    assert!(!html.contains("escritorio/"), "no muestra el video del computador");
+
+    let t = e.acceso_de(Accion::View, 950, "https://onvue.qawana.app", Fuente::Desktop);
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("Grabación del examen"), "{html}");
+    assert!(
+        html.contains(&format!("https://video.qawana.app/{carpeta}/final.mp4?URLPrefix=")),
+        "{html}"
+    );
+    assert!(html.contains("Se borra el"), "{html}");
+
+    let t = e.acceso_de(Accion::Download, 950, "https://onvue.qawana.app", Fuente::Desktop);
+    let (st, h, _) = e.pedir_crudo("GET", &format!("/descargar?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::FOUND);
+    assert!(h["location"].to_str().unwrap().contains("intento950-examen-u77-"));
+
+    // A los 30 días se borra del bucket y queda vencida.
+    sqlx::query("UPDATE grabaciones SET vence_en = now() - interval '1 minute' WHERE id = $1")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let t = e.acceso_de(Accion::Download, 950, "https://onvue.qawana.app", Fuente::Desktop);
+    let (st, err) = e.pedir("GET", &format!("/descargar?t={t}"), None, None).await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::GONE, Some("recording_expired"))
+    );
+    assert_eq!(qawana_onvue::union::vencer(&e.state).await, 1);
+    assert!(!e.bucket.ruta(&format!("{carpeta}/final.mp4")).exists());
+    assert!(!e.bucket.ruta(&format!("{carpeta}/miniaturas/0001.jpg")).exists());
+    let t = e.acceso_de(Accion::View, 950, "https://onvue.qawana.app", Fuente::Desktop);
+    let (_, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert!(html.contains("venció"), "{html}");
+
+    // Una sesión cerrada no recibe una grabación nueva.
+    let (st, err) = e
+        .pedir(
+            "POST",
+            "/v1/recordings",
+            Some(&sesion),
+            Some(json!({"course_id": 7, "cmid": 31})),
+        )
+        .await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::CONFLICT, Some("recording_closed"))
+    );
+}
+
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn ver_un_intento_sin_grabacion_del_computador(db: PgPool) {
+    let e = entorno(db);
+    let t = e.acceso_de(Accion::View, 12345, "https://onvue.qawana.app", Fuente::Desktop);
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(html.contains("No hay grabación del examen"), "{html}");
+}
+
+/// Con ffmpeg real: tres partes MP4 (H.264 + AAC) como las del computador se unen con audio.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+#[ignore = "necesita ffmpeg y ffprobe instalados"]
+async fn ffmpeg_real_computador_con_audio(db: PgPool) {
+    let mut e = entorno(db.clone());
+    let mut cfg = e.state.0.cfg.clone();
+    cfg.ffmpeg = "ffmpeg".into();
+    e.state = AppState::new(cfg, db, e.bucket.clone());
+    e.app = router(e.state.clone());
+    let sesion = e.sesion(
+        "exs_ffa",
+        "https://espe.qawana.app/mod/quiz/attempt.php?attempt=908&cmid=31",
+    );
+    let (st, r) = e
+        .pedir("POST", "/v1/recordings", Some(&sesion), Some(json!({"course_id": 7})))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    let (rec, token) = (
+        r["recording_id"].as_str().unwrap().to_string(),
+        r["recording_token"].as_str().unwrap().to_string(),
+    );
+    let tmp = std::env::temp_dir().join(format!("onvue-ffa-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for n in 1..=3 {
+        let salida = tmp.join(format!("{n}.mp4"));
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=640x480:rate=15",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2"])
+            .args(["-c:v", "libx264", "-b:v", "400k", "-c:a", "aac", "-b:a", "48k"])
+            .arg(&salida)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        e.subir_parte_tipo(&rec, &token, n, &std::fs::read(&salida).unwrap(), "video/mp4")
+            .await;
+    }
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    let estado = qawana_onvue::union::procesar_ya(&e.state, uuid::Uuid::parse_str(&rec).unwrap()).await;
+    assert_eq!(estado.as_deref(), Some("lista"));
+    let final_mp4 = e
+        .bucket
+        .ruta("escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_ffa/final.mp4");
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,height",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&final_mp4)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let streams = String::from_utf8_lossy(&out.stdout);
+    assert!(streams.contains("video,480"), "{streams}");
+    assert!(streams.contains("audio"), "{streams}");
 }

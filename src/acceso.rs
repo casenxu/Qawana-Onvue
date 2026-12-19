@@ -33,6 +33,29 @@ impl Accion {
     }
 }
 
+/// Qué grabación del intento: la del teléfono (segunda cámara) o la del computador
+/// (perfil Laboratorio). Los tokens anteriores no la traen: son del teléfono.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fuente {
+    #[default]
+    Phone,
+    Desktop,
+}
+
+impl Fuente {
+    /// Valor de la columna `grabaciones.fuente`.
+    pub fn columna(self) -> &'static str {
+        match self {
+            Self::Phone => crate::grabacion::FUENTE_TELEFONO,
+            Self::Desktop => crate::grabacion::FUENTE_ESCRITORIO,
+        }
+    }
+    pub fn es_default(&self) -> bool {
+        *self == Self::Phone
+    }
+}
+
 /// Claims del token de vista/descarga que firma el SaaS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingAccessClaims {
@@ -51,6 +74,8 @@ pub struct RecordingAccessClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_user: Option<String>,
     pub action: Accion,
+    #[serde(default, skip_serializing_if = "Fuente::es_default")]
+    pub source: Fuente,
     pub iat: i64,
     pub exp: i64,
 }

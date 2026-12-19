@@ -35,6 +35,12 @@ pub struct Config {
     pub part_max_bytes: i64,
     pub pairing_ttl_secs: i64,
     pub recording_token_ttl_secs: i64,
+    /// `ONVUE_DESKTOP_TOKEN_TTL_SECS`: vida del token de grabación del computador. Más largo que
+    /// el del teléfono: si el laboratorio se queda sin internet, la app sube lo pendiente después.
+    pub desktop_token_ttl_secs: i64,
+    /// `ONVUE_DESKTOP_RETENTION_DAYS`: días que se guarda el video del computador (perfil
+    /// Laboratorio). Debe coincidir con la regla de ciclo de vida del bucket.
+    pub desktop_retention_days: i32,
     pub upload_url_ttl_secs: i64,
     pub cdn_url_ttl_secs: i64,
     /// Espera tras el cierre para que el teléfono suba lo que falte.
@@ -71,6 +77,8 @@ impl Config {
             part_seconds: num("ONVUE_PART_SECONDS", 10),
             part_max_bytes: num("ONVUE_PART_MAX_BYTES", 8 * 1024 * 1024),
             finish_grace_secs: num("ONVUE_FINISH_GRACE_SECS", 120),
+            desktop_token_ttl_secs: num("ONVUE_DESKTOP_TOKEN_TTL_SECS", 12 * 3600),
+            desktop_retention_days: num("ONVUE_DESKTOP_RETENTION_DAYS", 30) as i32,
             ..Self::defaults()
         }
     }
@@ -96,6 +104,8 @@ impl Config {
             part_max_bytes: 8 * 1024 * 1024,
             pairing_ttl_secs: 15 * 60,
             recording_token_ttl_secs: 6 * 3600,
+            desktop_token_ttl_secs: 12 * 3600,
+            desktop_retention_days: 30,
             upload_url_ttl_secs: 120,
             cdn_url_ttl_secs: 5 * 60,
             finish_grace_secs: 120,

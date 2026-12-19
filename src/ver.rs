@@ -6,7 +6,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::acceso::{self, Accion, RecordingAccessClaims};
+use crate::acceso::{self, Accion, Fuente, RecordingAccessClaims};
 use crate::error::{ApiError, ApiResult};
 use crate::grabacion::{Grabacion, COLUMNAS};
 use crate::{cdn, unix_now, AppState};
@@ -42,11 +42,12 @@ async fn entrar(
         ));
     }
     let g = sqlx::query_as::<_, Grabacion>(&format!(
-        "SELECT {COLUMNAS} FROM grabaciones WHERE site_id = $1 AND attempt_id = $2 AND institution_id = $3"
+        "SELECT {COLUMNAS} FROM grabaciones WHERE site_id = $1 AND attempt_id = $2 AND institution_id = $3 AND fuente = $4"
     ))
     .bind(&c.site_id)
     .bind(c.attempt_id)
     .bind(&c.institution_id)
+    .bind(c.source.columna())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| ApiError::not_found("la grabación de ese intento"))?;
@@ -106,7 +107,16 @@ fn estado_legible(estado: &str) -> &'static str {
         "cerrando" | "procesando" => "La grabación se está procesando. Vuelve a intentarlo en unos minutos.",
         "sin_grabacion" => "No hay video para este intento.",
         "fallida" => "No se pudo procesar la grabación. Avisa a soporte de Qawana.",
+        "vencida" => "La grabación venció y se borró: se guarda 30 días después del examen.",
         _ => "La grabación no está disponible.",
+    }
+}
+
+/// Título de la página según la grabación: la del teléfono es lateral; la del computador, del examen.
+fn titulo(f: Fuente) -> &'static str {
+    match f {
+        Fuente::Phone => "Grabación lateral",
+        Fuente::Desktop => "Grabación del examen",
     }
 }
 
@@ -137,22 +147,34 @@ fn pagina(cuerpo: String, cdn: &str) -> Response {
 /// `GET /ver?t=<token>` — reproductor con URL del CDN firmada por 5 minutos.
 pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<ConToken>) -> ApiResult<Response> {
     let cdn_url = &s.0.cfg.cdn_url;
-    let (_, g) = match entrar(&s, &headers, &q.t, Accion::View).await {
+    let (c, g) = match entrar(&s, &headers, &q.t, Accion::View).await {
         Ok(v) => v,
         // El docente llega desde «Ver» del reporte de Moodle: una página, no un JSON.
         Err(e) if e.status == StatusCode::NOT_FOUND => {
-            let mut r = pagina(
-                "<h1>Grabación lateral</h1><p>No hay grabación lateral para este intento: el estudiante no conectó la segunda cámara.</p>".into(),
-                cdn_url,
-            );
+            let fuente = acceso::token_acceso(&s.0.cfg, &q.t, Accion::View, unix_now())
+                .map(|c| c.source)
+                .unwrap_or_default();
+            let texto = match fuente {
+                Fuente::Phone => {
+                    "No hay grabación lateral para este intento: el estudiante no conectó la segunda cámara."
+                }
+                Fuente::Desktop => "No hay grabación del examen para este intento.",
+            };
+            let mut r = pagina(format!("<h1>{}</h1><p>{texto}</p>", titulo(fuente)), cdn_url);
             *r.status_mut() = StatusCode::NOT_FOUND;
             return Ok(r);
         }
         Err(e) => return Err(e),
     };
-    if g.estado != "lista" {
+    let titulo = titulo(c.source);
+    let estado = if g.vencida(unix_now()) {
+        "vencida"
+    } else {
+        g.estado.as_str()
+    };
+    if estado != "lista" {
         return Ok(pagina(
-            format!("<h1>Grabación lateral</h1><p>{}</p>", estado_legible(&g.estado)),
+            format!("<h1>{titulo}</h1><p>{}</p>", estado_legible(estado)),
             cdn_url,
         ));
     }
@@ -185,13 +207,18 @@ pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<
             .collect();
         format!("<ul>{items}</ul>")
     };
+    let vence = g
+        .vence_en
+        .and_then(|v| v.format(time::macros::format_description!("[day]/[month]/[year]")).ok())
+        .map(|v| format!("<dt>Se borra el</dt><dd>{v}</dd>"))
+        .unwrap_or_default();
     let cuerpo = format!(
-        "<h1>Grabación lateral</h1>\
+        "<h1>{titulo}</h1>\
          <video controls preload=\"metadata\" src=\"{video}\"{poster}></video>\
          <h2>Huecos</h2>{huecos}\
          <h2>Integridad</h2><dl>\
          <dt>Intento</dt><dd>{intento}</dd><dt>Duración</dt><dd>{dur} s</dd>\
-         <dt>SHA-256 del MP4</dt><dd><code>{sha}</code></dd></dl>\
+         <dt>SHA-256 del MP4</dt><dd><code>{sha}</code></dd>{vence}</dl>\
          <p>Este enlace vence en 5 minutos. Cada vista queda registrada.</p>",
         video = esc(&video),
         intento = g.attempt_id.map_or_else(|| "—".into(), |a| a.to_string()),
@@ -216,7 +243,8 @@ pub fn nombre_descarga(g: &Grabacion, c: &RecordingAccessClaims, now: i64) -> St
         Some(p) if crate::grabacion::id_seguro(p) => format!("panel-{p}"),
         _ => format!("u{}", c.moodle_user_id),
     };
-    format!("qawana-{}-intento{}-{quien}-{cuando}.mp4", g.site_id, c.attempt_id)
+    let que = if g.es_escritorio() { "-examen" } else { "" };
+    format!("qawana-{}-intento{}{que}-{quien}-{cuando}.mp4", g.site_id, c.attempt_id)
 }
 
 /// `GET /descargar?t=<token>` — redirige al CDN con `response-content-disposition=attachment`.
@@ -226,6 +254,13 @@ pub async fn descargar(
     Query(q): Query<ConToken>,
 ) -> ApiResult<Response> {
     let (c, g) = entrar(&s, &headers, &q.t, Accion::Download).await?;
+    if g.vencida(unix_now()) {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "recording_expired",
+            estado_legible("vencida"),
+        ));
+    }
     if g.estado != "lista" {
         return Err(ApiError::conflict("recording_not_ready", estado_legible(&g.estado)));
     }

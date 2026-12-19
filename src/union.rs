@@ -61,6 +61,50 @@ async fn limpiar(s: &AppState) {
     let _ = sqlx::query("DELETE FROM jti_usados WHERE vence_en < now() - interval '1 day'")
         .execute(&s.0.db)
         .await;
+    vencer(s).await;
+}
+
+/// Grabaciones que pasaron su retención (perfil Laboratorio: 30 días): se borra el video, las
+/// miniaturas y el manifiesto del bucket y quedan `vencida`. La regla de ciclo de vida del
+/// bucket hace lo mismo por su cuenta (respaldo por si este servicio estuvo apagado).
+pub async fn vencer(s: &AppState) -> usize {
+    let vencidas: Vec<Grabacion> = match sqlx::query_as::<_, Grabacion>(&format!(
+        "SELECT {COLUMNAS} FROM grabaciones WHERE estado = 'lista' AND vence_en <= now() ORDER BY vence_en LIMIT 50"
+    ))
+    .fetch_all(&s.0.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("buscar grabaciones vencidas: {e}");
+            return 0;
+        }
+    };
+    let mut n = 0;
+    for g in vencidas {
+        let mut objetos = vec![g.objeto_final(), g.objeto_manifiesto()];
+        objetos.extend((1..=g.miniaturas.unwrap_or(0).max(0) as usize).map(|i| g.objeto_miniatura(i)));
+        let mut error = None;
+        for o in &objetos {
+            if let Err(e) = s.0.almacen.borrar(o).await {
+                error = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = error {
+            tracing::warn!(grabacion = %g.id, "no se pudo borrar al vencer: {e}");
+            continue;
+        }
+        if sqlx::query("UPDATE grabaciones SET estado = 'vencida' WHERE id = $1 AND estado = 'lista'")
+            .bind(g.id)
+            .execute(&s.0.db)
+            .await
+            .is_ok()
+        {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Une una grabación y deja el resultado en la base. Los errores se reintentan
@@ -80,7 +124,9 @@ pub async fn procesar(s: &AppState, g: Grabacion) {
         Ok(Resultado::Lista(m)) => {
             sqlx::query(
                 "UPDATE grabaciones SET estado = 'lista', procesada_en = now(), error_union = NULL,
-                        final_sha256 = $2, final_bytes = $3, duracion_seg = $4, miniaturas = $5, huecos = $6
+                        final_sha256 = $2, final_bytes = $3, duracion_seg = $4, miniaturas = $5, huecos = $6,
+                        vence_en = CASE WHEN retencion_dias IS NULL THEN NULL
+                                        ELSE now() + make_interval(days => retencion_dias) END
                  WHERE id = $1",
             )
             .bind(g.id)
@@ -150,9 +196,10 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
         .await
         .map_err(|e| e.to_string())?;
 
-    // 2. Unir en H.264 sin audio, 480p, con faststart para ver por rangos.
+    // 2. Unir en H.264, 480p, con faststart para ver por rangos. El teléfono no graba audio;
+    //    el computador sí (AAC).
     let ffmpeg = &s.0.cfg.ffmpeg;
-    correr(ffmpeg, dir, &args_union()).await?;
+    correr(ffmpeg, dir, &args_union(g.con_audio)).await?;
     // 3. Una miniatura por minuto.
     correr(ffmpeg, dir, &args_miniaturas()).await?;
 
@@ -184,11 +231,26 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
         .await
         .map_err(|e| e.to_string())?;
     almacen.subir(&ruta, &g.objeto_manifiesto(), "application/json").await?;
+    // 5. Las partes del computador se borran: el MP4 ya está verificado contra sus hashes, que
+    //    quedan en el manifiesto, y así no se paga dos veces el almacenamiento. Las del
+    //    teléfono se guardan como el original de la evidencia.
+    if g.es_escritorio() {
+        for p in &partes {
+            if let Err(e) = almacen.borrar(&p.objeto).await {
+                tracing::warn!(grabacion = %g.id, "no se pudo borrar la parte {}: {e}", p.numero);
+            }
+        }
+    }
     Ok(Resultado::Lista(Box::new(m)))
 }
 
-pub fn args_union() -> Vec<&'static str> {
-    vec![
+pub fn args_union(con_audio: bool) -> Vec<&'static str> {
+    let audio: &[&'static str] = if con_audio {
+        &["-c:a", "aac", "-b:a", "48k", "-ac", "1"]
+    } else {
+        &["-an"]
+    };
+    let mut v = vec![
         "-hide_banner",
         "-nostdin",
         "-y",
@@ -200,7 +262,9 @@ pub fn args_union() -> Vec<&'static str> {
         "0",
         "-i",
         "lista.txt",
-        "-an",
+    ];
+    v.extend_from_slice(audio);
+    v.extend_from_slice(&[
         "-vf",
         "scale=-2:'min(480,ih)'",
         "-c:v",
@@ -214,7 +278,8 @@ pub fn args_union() -> Vec<&'static str> {
         "-movflags",
         "+faststart",
         "final.mp4",
-    ]
+    ]);
+    v
 }
 
 pub fn args_miniaturas() -> Vec<&'static str> {
@@ -248,6 +313,8 @@ fn manifiesto(
     Manifiesto {
         version: 1,
         grabacion_id: g.id,
+        fuente: g.fuente.clone(),
+        con_audio: g.con_audio,
         session_id: g.session_id.clone(),
         institution_id: g.institution_id.clone(),
         site_id: g.site_id.clone(),

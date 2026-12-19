@@ -46,6 +46,8 @@ pub trait Almacen: Send + Sync {
     async fn tamano(&self, objeto: &str) -> Result<Option<i64>, Error>;
     async fn descargar(&self, objeto: &str, destino: &Path) -> Result<(), Error>;
     async fn subir(&self, origen: &Path, objeto: &str, tipo: &str) -> Result<(), Error>;
+    /// Borra un objeto; si no existe, no es error.
+    async fn borrar(&self, objeto: &str) -> Result<(), Error>;
 }
 
 /// Firma bytes con la clave de la cuenta de servicio.
@@ -392,6 +394,21 @@ impl Almacen for Gcs {
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("subir {objeto}: {e}"))?;
+        Ok(())
+    }
+
+    async fn borrar(&self, objeto: &str) -> Result<(), Error> {
+        let r = self
+            .http
+            .delete(self.url_objeto(objeto))
+            .bearer_auth(self.cuenta.token().await?)
+            .send()
+            .await
+            .map_err(|e| format!("borrar {objeto}: {e}"))?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        r.error_for_status().map_err(|e| format!("borrar {objeto}: {e}"))?;
         Ok(())
     }
 }

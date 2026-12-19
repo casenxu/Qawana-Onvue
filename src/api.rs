@@ -134,7 +134,7 @@ pub async fn crear_emparejamiento(
     let g = sqlx::query_as::<_, Grabacion>(&format!(
         "INSERT INTO grabaciones (id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid, attempt_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (session_id) DO UPDATE SET session_id = EXCLUDED.session_id
+         ON CONFLICT (session_id, fuente) DO UPDATE SET session_id = EXCLUDED.session_id
          RETURNING {COLUMNAS}"
     ))
     .bind(Uuid::new_v4())
@@ -201,6 +201,117 @@ pub async fn crear_emparejamiento(
             "qr_token": token,
             "code": codigo,
             "expires_at": ts(vence),
+            "server_time": unix_now(),
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct NuevaGrabacionEscritorio {
+    pub course_id: i64,
+    #[serde(default)]
+    pub cmid: Option<i64>,
+    #[serde(default)]
+    pub attempt_id: Option<i64>,
+    /// La app graba con micrófono (por omisión, sí).
+    #[serde(default = "si")]
+    pub audio: bool,
+}
+
+fn si() -> bool {
+    true
+}
+
+/// `POST /v1/recordings` — la app de escritorio graba todo el examen (perfil Laboratorio,
+/// Casen 2026-12-18) y lo sube por partes igual que el teléfono. No hay emparejamiento: con el
+/// token de sesión del SaaS recibe un token de grabación propio (más largo que el del
+/// teléfono, para subir lo que quedó pendiente si se cortó internet). Si la sesión ya tiene
+/// grabación del computador (la app se reinició), sigue la misma: `next_part` dice desde qué
+/// número seguir y el token anterior deja de valer.
+pub async fn crear_grabacion_escritorio(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<NuevaGrabacionEscritorio>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let c = acceso::sesion_examen(&s.0.cfg, bearer(&headers)?, unix_now())?;
+    if b.course_id <= 0 {
+        return Err(ApiError::bad_request("course_id debe ser positivo"));
+    }
+    if !grabacion::id_seguro(&c.site_id) || !grabacion::id_seguro(&c.session_id) {
+        return Err(ApiError::bad_request("site_id o session_id no válido para una ruta"));
+    }
+    let (cmid, attempt_id) = acceso::intento_de_sesion(&c, b.cmid, b.attempt_id)?;
+    let cfg = &s.0.cfg;
+    let token = secretos::token();
+
+    let mut tx = s.0.db.begin().await?;
+    let g = sqlx::query_as::<_, Grabacion>(&format!(
+        "INSERT INTO grabaciones (id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid,
+                                  attempt_id, fuente, con_audio, retencion_dias)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{esc}', $10, $11)
+         ON CONFLICT (session_id, fuente) DO UPDATE SET session_id = EXCLUDED.session_id
+         RETURNING {COLUMNAS}",
+        esc = grabacion::FUENTE_ESCRITORIO
+    ))
+    .bind(Uuid::new_v4())
+    .bind(&c.session_id)
+    .bind(&c.institution_id)
+    .bind(&c.site_id)
+    .bind(c.moodle_user_id)
+    .bind(b.course_id)
+    .bind(c.quiz_id)
+    .bind(cmid)
+    .bind(attempt_id)
+    .bind(b.audio)
+    .bind(cfg.desktop_retention_days)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => {
+            ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
+        }
+        _ => e.into(),
+    })?;
+    let otro_intento = matches!((g.attempt_id, attempt_id), (Some(a), Some(b)) if a != b);
+    if otro_intento || g.cmid != cmid || g.course_id != b.course_id {
+        return Err(ApiError::conflict(
+            "attempt_mismatch",
+            "la sesión ya tiene una grabación de otro intento",
+        ));
+    }
+    if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
+        return Err(ApiError::conflict("recording_closed", "la grabación ya se cerró"));
+    }
+    if g.attempt_id.is_none() {
+        if let Some(a) = attempt_id {
+            fijar_intento(&mut tx, g.id, a).await?;
+        }
+    }
+    let (vence,): (OffsetDateTime,) = sqlx::query_as(
+        "UPDATE grabaciones SET estado = 'grabando', token_grabacion_hash = $2,
+                token_grabacion_exp = now() + make_interval(secs => $3)
+         WHERE id = $1 RETURNING token_grabacion_exp",
+    )
+    .bind(g.id)
+    .bind(secretos::sha256_hex(&token))
+    .bind(cfg.desktop_token_ttl_secs as f64)
+    .fetch_one(&mut *tx)
+    .await?;
+    let (ultima,): (Option<i32>,) = sqlx::query_as("SELECT max(numero) FROM partes WHERE grabacion_id = $1")
+        .bind(g.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "recording_id": g.id,
+            "recording_token": token,
+            "token_expires_at": ts(vence),
+            "next_part": ultima.unwrap_or(0) + 1,
+            "part_seconds": cfg.part_seconds,
+            "max_part_bytes": cfg.part_max_bytes,
+            "retention_days": cfg.desktop_retention_days,
             "server_time": unix_now(),
         })),
     ))
@@ -694,6 +805,8 @@ pub async fn estado_grabacion(
         "parts_uploaded": subidas,
         "last_part_at": ultima.map(ts),
         "gaps": g.huecos.0,
+        "source": g.fuente,
+        "expires_at": g.vence_en.map(ts),
         "final_sha256": g.final_sha256,
         "duration_seconds": g.duracion_seg,
         "server_time": unix_now(),

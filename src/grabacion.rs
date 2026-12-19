@@ -28,11 +28,27 @@ pub struct Grabacion {
     pub duracion_seg: Option<f64>,
     pub miniaturas: Option<i32>,
     pub huecos: sqlx::types::Json<Vec<Hueco>>,
+    /// `telefono` (segunda cámara) o `escritorio` (la app graba el examen: perfil Laboratorio).
+    pub fuente: String,
+    pub con_audio: bool,
+    /// Días que se guarda el video después de unirlo (`None`: sin vencimiento propio).
+    pub retencion_dias: Option<i32>,
+    /// Cuándo se borra el video (se fija al unirlo).
+    pub vence_en: Option<OffsetDateTime>,
 }
 
 pub const COLUMNAS: &str = "id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid, \
      attempt_id, estado, token_grabacion_exp, creada_en, cierre_pedido_en, procesada_en, intentos_union, \
-     error_union, final_sha256, final_bytes, duracion_seg, miniaturas, huecos";
+     error_union, final_sha256, final_bytes, duracion_seg, miniaturas, huecos, fuente, con_audio, \
+     retencion_dias, vence_en";
+
+pub const FUENTE_TELEFONO: &str = "telefono";
+pub const FUENTE_ESCRITORIO: &str = "escritorio";
+
+/// Carpeta raíz de las grabaciones del computador. La regla de ciclo de vida del bucket borra
+/// todo lo que está debajo a los 30 días (`deploy/ciclo-de-vida.json`), además del borrado que
+/// hace el propio servicio al vencer (`union::vencer`).
+pub const PREFIJO_ESCRITORIO: &str = "escritorio";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Parte {
@@ -53,11 +69,24 @@ pub fn id_seguro(s: &str) -> bool {
 impl Grabacion {
     /// `sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/sesiones/<sesión>`. Va por sesión y no
     /// por intento porque el teléfono empieza a subir antes de que exista el intento.
+    /// Las del computador van debajo de `escritorio/` (ver [`PREFIJO_ESCRITORIO`]).
     pub fn carpeta(&self) -> String {
-        format!(
+        let base = format!(
             "sitios/{}/cursos/{}/cuestionarios/{}/sesiones/{}",
             self.site_id, self.course_id, self.cmid, self.session_id
-        )
+        );
+        if self.es_escritorio() {
+            format!("{PREFIJO_ESCRITORIO}/{base}")
+        } else {
+            base
+        }
+    }
+    pub fn es_escritorio(&self) -> bool {
+        self.fuente == FUENTE_ESCRITORIO
+    }
+    /// ¿Ya pasó su retención (aunque la limpieza todavía no la marque `vencida`)?
+    pub fn vencida(&self, now: i64) -> bool {
+        self.estado == "vencida" || self.vence_en.is_some_and(|v| v.unix_timestamp() <= now)
     }
     pub fn objeto_parte(&self, n: i32, ext: &str) -> String {
         format!("{}/partes/{n:06}.{ext}", self.carpeta())
@@ -163,6 +192,9 @@ pub struct FinalManifiesto {
 pub struct Manifiesto {
     pub version: u32,
     pub grabacion_id: Uuid,
+    /// `telefono` o `escritorio`.
+    pub fuente: String,
+    pub con_audio: bool,
     pub session_id: String,
     pub institution_id: String,
     pub site_id: String,
@@ -197,6 +229,20 @@ mod tests {
             g.objeto_miniatura(3),
             "sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1/miniaturas/0003.jpg"
         );
+    }
+
+    #[test]
+    fn el_computador_va_debajo_de_escritorio() {
+        let mut g = ejemplo();
+        g.fuente = FUENTE_ESCRITORIO.into();
+        assert_eq!(
+            g.objeto_final(),
+            "escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_1/final.mp4"
+        );
+        assert!(!g.vencida(0));
+        g.vence_en = Some(OffsetDateTime::UNIX_EPOCH + time::Duration::days(30));
+        assert!(!g.vencida(86_400));
+        assert!(g.vencida(31 * 86_400));
     }
 
     #[test]
@@ -278,6 +324,10 @@ mod tests {
             duracion_seg: None,
             miniaturas: None,
             huecos: sqlx::types::Json(vec![]),
+            fuente: FUENTE_TELEFONO.into(),
+            con_audio: false,
+            retencion_dias: None,
+            vence_en: None,
         }
     }
 }

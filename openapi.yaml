@@ -181,6 +181,46 @@ paths:
           description: "`wrong_number`"
           content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } }
 
+  /v1/recordings:
+    post:
+      tags: [grabación]
+      summary: Grabación del computador (perfil Laboratorio)
+      description: >
+        La app de escritorio graba todo el examen y lo sube por partes, igual que el teléfono,
+        con un token de grabación propio de 12 h. Si la sesión ya tiene grabación del
+        computador (la app se reinició), devuelve la misma con un token nuevo y `next_part`.
+        El video se guarda `retention_days` días después de unirlo, debajo de `escritorio/`.
+      security: [{ examSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [course_id]
+              properties:
+                course_id: { type: integer }
+                cmid: { type: integer }
+                attempt_id: { type: integer }
+                audio: { type: boolean, default: true }
+      responses:
+        "201":
+          description: Grabación creada o retomada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  recording_id: { type: string, format: uuid }
+                  recording_token: { type: string }
+                  token_expires_at: { type: integer }
+                  next_part: { type: integer }
+                  part_seconds: { type: integer }
+                  max_part_bytes: { type: integer }
+                  retention_days: { type: integer }
+                  server_time: { type: integer }
+        "409": { description: "recording_closed, attempt_taken o attempt_mismatch" }
+
   /v1/recordings/{id}:
     get:
       tags: [grabación]
@@ -201,6 +241,8 @@ paths:
                   parts_uploaded: { type: integer }
                   last_part_at: { type: [integer, "null"] }
                   gaps: { type: array, items: { $ref: "#/components/schemas/Hueco" } }
+                  source: { type: string, enum: [telefono, escritorio] }
+                  expires_at: { type: [integer, "null"], description: "Cuándo se borra el video (perfil Laboratorio)" }
                   final_sha256: { type: [string, "null"] }
                   duration_seconds: { type: [number, "null"] }
                   server_time: { type: integer }
@@ -402,7 +444,8 @@ paths:
         `t` es un token `qw1` `recording_access` firmado por el SaaS, de 60 s
         y un solo uso (ver `docs/token-acceso-saas.md`). Cada uso queda en la
         auditoría. La página carga el MP4 desde Cloud CDN con una firma
-        `URLPrefix` de 5 minutos sobre la carpeta de la grabación.
+        `URLPrefix` de 5 minutos sobre la carpeta de la grabación. Con `source: desktop` en el
+        token abre la grabación del computador (perfil Laboratorio); sin él, la del teléfono.
       parameters: [{ $ref: "#/components/parameters/TokenAcceso" }]
       responses:
         "200":
@@ -470,7 +513,7 @@ components:
         detail: { type: string }
     EstadoGrabacion:
       type: string
-      enum: [pendiente, grabando, cerrando, procesando, lista, sin_grabacion, fallida]
+      enum: [pendiente, grabando, cerrando, procesando, lista, sin_grabacion, fallida, vencida]
     Hueco:
       type: object
       properties:

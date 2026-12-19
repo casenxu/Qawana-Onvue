@@ -16,6 +16,22 @@ El video nunca pasa por este servidor. No guarda nombres: sólo ids de Moodle
 y del SaaS. Diseño aprobado:
 [Etapa 1: grabaciones de la segunda cámara](https://claude.ai/artifact/HPoab9skiAJ29UcUd5rc5d).
 
+## Grabación del computador (perfil Laboratorio)
+
+Desde el 2026-12-18 la app de escritorio también graba aquí todo el examen cuando el
+cuestionario usa el perfil **Laboratorio** (o la grabación «Video completo en la nube»):
+
+- `POST /v1/recordings` con el token de sesión crea (o retoma) la grabación `escritorio` de la
+  sesión y entrega un token de grabación de 12 h; con él la app usa los mismos
+  `…/parts`, `…/parts/{n}/done` y `…/finish` que el teléfono. Una sesión puede tener las dos.
+- Cada parte es un MP4 (macOS) o WebM (Windows) completo de 10 s con audio; se unen en H.264
+  480p + AAC.
+- Todo va debajo de `escritorio/sitios/…`. Al unir se borran las partes (los hashes quedan en
+  el manifiesto) y se fija `vence_en` = 30 días. El servicio borra el video al vencer
+  (`estado = vencida`) y la regla del bucket `deploy/ciclo-de-vida.json` borra `escritorio/` a
+  los 31 días como respaldo.
+- Para ver o descargar, el token `recording_access` lleva `"source": "desktop"`.
+
 ## Piezas
 
 | Pieza | Dónde |
@@ -55,6 +71,7 @@ Contrato completo en [`openapi.yaml`](openapi.yaml).
 | `GET /v1/recordings/{id}/frame` | app | la muestra al estudiante para confirmar el encuadre |
 | `POST /v1/recordings/{id}/parts` | teléfono | URL firmada V4 `PUT` para la parte `n` |
 | `POST /v1/recordings/{id}/parts/{n}/done` | teléfono | registra hash y hora del servidor |
+| `POST /v1/recordings` | app | grabación del computador (perfil Laboratorio) + token de grabación |
 | `POST /v1/recordings/{id}/finish` | app o teléfono | cierra; tras 2 min se une |
 | `GET /ver?t=…` | docente (desde Moodle) | reproductor con URL del CDN firmada |
 | `GET /descargar?t=…` | docente (desde Moodle) | redirige al CDN con `attachment` |

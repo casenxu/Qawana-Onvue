@@ -85,3 +85,11 @@ vive en `src/acceso.rs` de este servicio para no cambiar el crate compartido.
   consultar el estado por intento. Propuesta: el SaaS expone
   `GET /v1/recordings/status?attempt_ids=…` y lo pide al servicio con un
   secreto compartido, o el servicio publica un endpoint firmado. Por decidir.
+
+## Grabación del computador (perfil Laboratorio, 2026-12-18)
+
+El cuerpo de `POST /v1/recordings/access-tokens` acepta `"source": "desktop"` y el token lleva
+entonces el claim `"source": "desktop"`: el servicio abre la grabación `escritorio` del intento
+(la que hizo la app de escritorio) en vez de la del teléfono. Sin `source` todo queda como antes
+(el claim no se escribe y vale `phone`). Implementado en el SaaS
+(`src/http/handlers/v1/recording_access.rs`) y en el plugin 0.10.0 (`recording.php?source=desktop`).

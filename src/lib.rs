@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/pairings/claim", post(api::canjear))
         .route("/v1/pairings/{id}", get(api::estado_emparejamiento))
         .route("/v1/pairings/{id}/confirm", post(api::confirmar))
+        .route("/v1/recordings", post(api::crear_grabacion_escritorio))
         .route("/v1/recordings/{id}", get(api::estado_grabacion))
         .route("/v1/recordings/{id}/attempt", put(api::fijar_intento_grabacion))
         .route(
