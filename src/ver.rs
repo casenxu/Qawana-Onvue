@@ -121,10 +121,17 @@ fn titulo(f: Fuente) -> &'static str {
 }
 
 fn pagina(cuerpo: String, cdn: &str) -> Response {
+    // El título de la pestaña es el mismo <h1> de la página (lateral o del examen).
+    let titulo_pestana = cuerpo
+        .split("<h1>")
+        .nth(1)
+        .and_then(|x| x.split("</h1>").next())
+        .unwrap_or("Grabación")
+        .to_string();
     let mut r = Html(format!(
         "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>Grabación lateral · Qawana</title><style>\
+         <title>{titulo_pestana} · Qawana</title><style>\
          body{{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f6f7f9;color:#1d2330}}\
          main{{max-width:960px;margin:auto}}video{{width:100%;background:#000;border-radius:8px}}\
          dl{{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px}}dt{{color:#5b6475}}\
