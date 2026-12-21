@@ -14,6 +14,9 @@ use crate::{cdn, unix_now, AppState};
 #[derive(Deserialize)]
 pub struct ConToken {
     pub t: String,
+    /// Segundo del video donde empezar (incidencia del Laboratorio, Casen 2026-12-21).
+    #[serde(default)]
+    pub at: Option<u32>,
 }
 
 /// Verifica el token, consume su `jti`, busca la grabación y deja la auditoría.
@@ -187,7 +190,22 @@ pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<
     }
     let firma = firma_de(&s, &g);
     let base = format!("{}/", g.carpeta());
-    let video = cdn::url(cdn_url, &format!("{base}final.mp4"), &firma, None);
+    let mut video = cdn::url(cdn_url, &format!("{base}final.mp4"), &firma, None);
+    // Desde la incidencia: el reproductor empieza en ese segundo (fragmento de medios #t=).
+    let desde =
+        q.at.filter(|&a| a > 0 && g.duracion_seg.is_none_or(|d| f64::from(a) < d));
+    if let Some(a) = desde {
+        video.push_str(&format!("#t={a}"));
+    }
+    let aviso_desde = desde
+        .map(|a| {
+            format!(
+                "<p>Empieza en el minuto {}:{:02}, donde se registró la incidencia.</p>",
+                a / 60,
+                a % 60
+            )
+        })
+        .unwrap_or_default();
     let poster = if g.miniaturas.unwrap_or(0) > 0 {
         format!(
             " poster=\"{}\"",
@@ -221,7 +239,7 @@ pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<
         .unwrap_or_default();
     let cuerpo = format!(
         "<h1>{titulo}</h1>\
-         <video controls preload=\"metadata\" src=\"{video}\"{poster}></video>\
+         {aviso_desde}<video controls preload=\"metadata\" src=\"{video}\"{poster}></video>\
          <h2>Huecos</h2>{huecos}\
          <h2>Integridad</h2><dl>\
          <dt>Intento</dt><dd>{intento}</dd><dt>Duración</dt><dd>{dur} s</dd>\

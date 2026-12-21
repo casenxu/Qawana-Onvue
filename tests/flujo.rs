@@ -973,6 +973,12 @@ async fn grabacion_del_computador_para_laboratorio(db: PgPool) {
     let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(html.contains("Grabación del examen"), "{html}");
+
+    // Desde una incidencia: el reproductor empieza en ese segundo.
+    let t = e.acceso_de(Accion::View, 950, "https://onvue.qawana.app", Fuente::Desktop);
+    let (st, _, html) = e.pedir_crudo("GET", &format!("/ver?t={t}&at=1"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains("#t=1\"") && html.contains("minuto 0:01"), "{html}");
     assert!(
         html.contains(&format!("https://video.qawana.app/{carpeta}/final.mp4?URLPrefix=")),
         "{html}"
