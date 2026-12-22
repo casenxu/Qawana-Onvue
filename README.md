@@ -25,7 +25,9 @@ cuestionario usa el perfil **Laboratorio** (o la grabación «Video completo en 
   sesión y entrega un token de grabación de 12 h; con él la app usa los mismos
   `…/parts`, `…/parts/{n}/done` y `…/finish` que el teléfono. Una sesión puede tener las dos.
 - Cada parte es un MP4 (macOS) o WebM (Windows) completo de 10 s con audio; se unen en H.264
-  480p + AAC.
+  480p + AAC. Con el perfil **Solo Monitor** (2026-12-22, computador sin cámara) la app graba la
+  pantalla del examen y crea la grabación con `"audio": false`: se une sin audio y hasta 900p
+  para que las preguntas se puedan leer.
 - Todo va debajo de `escritorio/sitios/…`. Al unir se borran las partes (los hashes quedan en
   el manifiesto) y se fija `vence_en` = 30 días. El servicio borra el video al vencer
   (`estado = vencida`) y la regla del bucket `deploy/ciclo-de-vida.json` borra `escritorio/` a
@@ -84,7 +86,7 @@ lista | sin_grabacion | fallida`.
 ```
 sitios/<sitio>/cursos/<curso>/cuestionarios/<cmid>/sesiones/<session_id>/
   partes/000001.webm …      partes de 10 s tal como las grabó el teléfono
-  final.mp4                 H.264, 480p, sin audio, +faststart
+  final.mp4                 H.264, 480p (pantalla del examen: hasta 900p), +faststart
   miniaturas/0001.jpg …     una por minuto
   manifiesto.json           hashes de partes y del MP4, horas, huecos
 ```

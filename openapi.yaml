@@ -418,7 +418,7 @@ paths:
         Lo llama la app (token de sesión) o el teléfono (token de grabación).
         La grabación pasa a `cerrando`; el teléfono puede seguir subiendo lo
         que falte. Pasado `merge_after` (2 minutos), un trabajo une las partes
-        en `final.mp4` (H.264, 480p, sin audio, faststart), genera una
+        en `final.mp4` (H.264 de hasta 480p, o 900p si es la pantalla del examen; faststart), genera una
         miniatura por minuto y guarda `manifiesto.json` con hashes y huecos.
         Si el teléfono deja de subir y su token vence (6 h) sin cierre, la
         grabación se une igual.

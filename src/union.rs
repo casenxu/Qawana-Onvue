@@ -196,10 +196,10 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
         .await
         .map_err(|e| e.to_string())?;
 
-    // 2. Unir en H.264, 480p, con faststart para ver por rangos. El teléfono no graba audio;
-    //    el computador sí (AAC).
+    // 2. Unir en H.264 con faststart para ver por rangos. El teléfono no graba audio; el
+    //    computador sí (AAC), salvo con el perfil «Solo Monitor», que graba la pantalla.
     let ffmpeg = &s.0.cfg.ffmpeg;
-    correr(ffmpeg, dir, &args_union(g.con_audio)).await?;
+    correr(ffmpeg, dir, &args_union(g.con_audio, alto_maximo(g.es_escritorio(), g.con_audio))).await?;
     // 3. Una miniatura por minuto.
     correr(ffmpeg, dir, &args_miniaturas()).await?;
 
@@ -244,7 +244,17 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
     Ok(Resultado::Lista(Box::new(m)))
 }
 
-pub fn args_union(con_audio: bool) -> Vec<&'static str> {
+/// Alto máximo del video final: 480p para las cámaras y 900p para la pantalla del examen
+/// (computador sin audio), porque ahí hay que poder leer las preguntas.
+pub fn alto_maximo(escritorio: bool, con_audio: bool) -> u32 {
+    if escritorio && !con_audio {
+        900
+    } else {
+        480
+    }
+}
+
+pub fn args_union(con_audio: bool, alto: u32) -> Vec<String> {
     let audio: &[&'static str] = if con_audio {
         &["-c:a", "aac", "-b:a", "48k", "-ac", "1"]
     } else {
@@ -264,9 +274,10 @@ pub fn args_union(con_audio: bool) -> Vec<&'static str> {
         "lista.txt",
     ];
     v.extend_from_slice(audio);
+    let escala = format!("scale=-2:'min({alto},trunc(ih/2)*2)'");
     v.extend_from_slice(&[
         "-vf",
-        "scale=-2:'min(480,ih)'",
+        &escala,
         "-c:v",
         "libx264",
         "-preset",
@@ -279,7 +290,7 @@ pub fn args_union(con_audio: bool) -> Vec<&'static str> {
         "+faststart",
         "final.mp4",
     ]);
-    v
+    v.into_iter().map(String::from).collect()
 }
 
 pub fn args_miniaturas() -> Vec<&'static str> {
@@ -348,7 +359,7 @@ fn manifiesto(
     }
 }
 
-async fn correr(bin: &str, dir: &Path, args: &[&str]) -> Result<(), String> {
+async fn correr<A: AsRef<std::ffi::OsStr>>(bin: &str, dir: &Path, args: &[A]) -> Result<(), String> {
     let out = tokio::process::Command::new(bin)
         .args(args)
         .current_dir(dir)

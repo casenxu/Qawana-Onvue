@@ -1101,3 +1101,65 @@ async fn ffmpeg_real_computador_con_audio(db: PgPool) {
     assert!(streams.contains("video,480"), "{streams}");
     assert!(streams.contains("audio"), "{streams}");
 }
+
+/// Con ffmpeg real: la pantalla del perfil «Solo Monitor» (sin audio) queda legible, no a 480p.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+#[ignore = "necesita ffmpeg y ffprobe instalados"]
+async fn ffmpeg_real_pantalla_del_computador(db: PgPool) {
+    let mut e = entorno(db.clone());
+    let mut cfg = e.state.0.cfg.clone();
+    cfg.ffmpeg = "ffmpeg".into();
+    e.state = AppState::new(cfg, db, e.bucket.clone());
+    e.app = router(e.state.clone());
+    let sesion = e.sesion(
+        "exs_ffp",
+        "https://espe.qawana.app/mod/quiz/attempt.php?attempt=909&cmid=31",
+    );
+    let pedido = json!({"course_id": 7, "audio": false});
+    let (st, r) = e.pedir("POST", "/v1/recordings", Some(&sesion), Some(pedido)).await;
+    assert_eq!(st, StatusCode::CREATED, "{r}");
+    let (rec, token) = (
+        r["recording_id"].as_str().unwrap().to_string(),
+        r["recording_token"].as_str().unwrap().to_string(),
+    );
+    let tmp = std::env::temp_dir().join(format!("onvue-ffp-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for n in 1..=2 {
+        let salida = tmp.join(format!("{n}.mp4"));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc=size=1600x1000:rate=5", "-t", "2"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "600k"])
+            .arg(&salida)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        e.subir_parte_tipo(&rec, &token, n, &std::fs::read(&salida).unwrap(), "video/mp4")
+            .await;
+    }
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    let estado = qawana_onvue::union::procesar_ya(&e.state, uuid::Uuid::parse_str(&rec).unwrap()).await;
+    assert_eq!(estado.as_deref(), Some("lista"));
+    let final_mp4 = e
+        .bucket
+        .ruta("escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_ffp/final.mp4");
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height"])
+        .args(["-of", "csv=p=0"])
+        .arg(&final_mp4)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "video,1440,900");
+}
+
+#[test]
+fn alto_del_video_final() {
+    use qawana_onvue::union::{alto_maximo, args_union};
+    // Teléfono y Laboratorio (cámara): 480p. Pantalla del examen (computador sin audio): 900p.
+    assert_eq!(alto_maximo(false, false), 480);
+    assert_eq!(alto_maximo(true, true), 480);
+    assert_eq!(alto_maximo(true, false), 900);
+    assert!(args_union(false, 900).iter().any(|a| a.contains("min(900,")));
+}
