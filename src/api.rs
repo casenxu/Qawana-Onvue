@@ -132,8 +132,8 @@ pub async fn crear_emparejamiento(
 
     let mut tx = s.0.db.begin().await?;
     let g = sqlx::query_as::<_, Grabacion>(&format!(
-        "INSERT INTO grabaciones (id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid, attempt_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO grabaciones (id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (session_id, fuente) DO UPDATE SET session_id = EXCLUDED.session_id
          RETURNING {COLUMNAS}"
     ))
@@ -145,15 +145,8 @@ pub async fn crear_emparejamiento(
     .bind(b.course_id)
     .bind(c.quiz_id)
     .bind(cmid)
-    .bind(attempt_id)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => {
-            ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
-        }
-        _ => e.into(),
-    })?;
+    .await?;
     // El intento puede llegar después (`PUT …/attempt`); si ya está, no puede cambiar.
     let otro_intento = matches!((g.attempt_id, attempt_id), (Some(a), Some(b)) if a != b);
     if otro_intento || g.cmid != cmid || g.course_id != b.course_id {
@@ -162,12 +155,14 @@ pub async fn crear_emparejamiento(
             "la sesión ya tiene una grabación de otro intento",
         ));
     }
-    if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
+    if g.reabrible() {
+        reabrir(&mut tx, g.id).await?;
+    } else if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
         return Err(ApiError::conflict("recording_closed", "la grabación ya se cerró"));
     }
     if g.attempt_id.is_none() {
         if let Some(a) = attempt_id {
-            fijar_intento(&mut tx, g.id, a).await?;
+            fijar_intento(&mut tx, &g, a).await?;
         }
     }
     // Un emparejamiento nuevo anula los que no se completaron.
@@ -247,8 +242,8 @@ pub async fn crear_grabacion_escritorio(
     let mut tx = s.0.db.begin().await?;
     let g = sqlx::query_as::<_, Grabacion>(&format!(
         "INSERT INTO grabaciones (id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid,
-                                  attempt_id, fuente, con_audio, retencion_dias)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{esc}', $10, $11)
+                                  fuente, con_audio, retencion_dias)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '{esc}', $9, $10)
          ON CONFLICT (session_id, fuente) DO UPDATE SET session_id = EXCLUDED.session_id
          RETURNING {COLUMNAS}",
         esc = grabacion::FUENTE_ESCRITORIO
@@ -261,17 +256,10 @@ pub async fn crear_grabacion_escritorio(
     .bind(b.course_id)
     .bind(c.quiz_id)
     .bind(cmid)
-    .bind(attempt_id)
     .bind(b.audio)
     .bind(cfg.desktop_retention_days)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => {
-            ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
-        }
-        _ => e.into(),
-    })?;
+    .await?;
     let otro_intento = matches!((g.attempt_id, attempt_id), (Some(a), Some(b)) if a != b);
     if otro_intento || g.cmid != cmid || g.course_id != b.course_id {
         return Err(ApiError::conflict(
@@ -279,17 +267,19 @@ pub async fn crear_grabacion_escritorio(
             "la sesión ya tiene una grabación de otro intento",
         ));
     }
-    if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
+    if g.reabrible() {
+        reabrir(&mut tx, g.id).await?;
+    } else if !matches!(g.estado.as_str(), "pendiente" | "grabando") {
         return Err(ApiError::conflict("recording_closed", "la grabación ya se cerró"));
     }
     if g.attempt_id.is_none() {
         if let Some(a) = attempt_id {
-            fijar_intento(&mut tx, g.id, a).await?;
+            fijar_intento(&mut tx, &g, a).await?;
         }
     }
     let (vence,): (OffsetDateTime,) = sqlx::query_as(
         "UPDATE grabaciones SET estado = 'grabando', token_grabacion_hash = $2,
-                token_grabacion_exp = now() + make_interval(secs => $3)
+                token_grabacion_exp = now() + make_interval(secs => $3), ultima_actividad = now()
          WHERE id = $1 RETURNING token_grabacion_exp",
     )
     .bind(g.id)
@@ -317,17 +307,68 @@ pub async fn crear_grabacion_escritorio(
     ))
 }
 
-/// Fija el intento de una grabación que aún no lo tiene.
-async fn fijar_intento(tx: &mut sqlx::PgConnection, id: Uuid, attempt_id: i64) -> ApiResult<()> {
+/// Vuelve a recibir video una grabación que había cerrado el servicio.
+async fn reabrir(tx: &mut sqlx::PgConnection, id: Uuid) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE grabaciones SET estado = 'grabando', cierre_automatico = false, cierre_pedido_en = NULL,
+                intentos_union = 0, vence_en = NULL, ultima_actividad = now()
+         WHERE id = $1 AND cierre_automatico AND estado IN ('cerrando', 'procesando', 'lista', 'sin_grabacion')",
+    )
+    .bind(id)
+    .execute(tx)
+    .await?;
+    tracing::info!(grabacion = %id, "reabierta: llegó más video");
+    Ok(())
+}
+
+fn intento_ocupado() -> ApiError {
+    ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
+}
+
+/// Fija el intento de una grabación que aún no lo tiene. Si el estudiante cerró la app y volvió a
+/// abrir el examen, Moodle retoma el mismo intento con una sesión nueva: la grabación de la sesión
+/// anterior pasa a ser la primera parte de esta y se unen en un solo video. Una que ya cerró la
+/// app (examen terminado) o de otro estudiante no se toca.
+async fn fijar_intento(tx: &mut sqlx::PgConnection, g: &Grabacion, attempt_id: i64) -> ApiResult<()> {
+    let anterior: Option<Grabacion> = sqlx::query_as(&format!(
+        "SELECT {COLUMNAS} FROM grabaciones WHERE site_id = $1 AND attempt_id = $2 AND fuente = $3 AND id <> $4 FOR UPDATE"
+    ))
+    .bind(&g.site_id)
+    .bind(attempt_id)
+    .bind(&g.fuente)
+    .bind(g.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(a) = anterior {
+        let mismo = a.institution_id == g.institution_id
+            && a.moodle_user_id == g.moodle_user_id
+            && a.quiz_id == g.quiz_id
+            && a.cmid == g.cmid;
+        let abierta = matches!(a.estado.as_str(), "pendiente" | "grabando") || a.reabrible();
+        if !mismo || !abierta {
+            return Err(intento_ocupado());
+        }
+        sqlx::query("UPDATE grabaciones SET continua_en = $2 WHERE continua_en = $1")
+            .bind(a.id)
+            .bind(g.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE grabaciones SET attempt_id = NULL, estado = 'continuada', continua_en = $2, vence_en = NULL WHERE id = $1",
+        )
+        .bind(a.id)
+        .bind(g.id)
+        .execute(&mut *tx)
+        .await?;
+        tracing::info!(anterior = %a.id, grabacion = %g.id, attempt_id, "el intento sigue en otra sesión");
+    }
     sqlx::query("UPDATE grabaciones SET attempt_id = $2 WHERE id = $1 AND attempt_id IS NULL")
-        .bind(id)
+        .bind(g.id)
         .bind(attempt_id)
         .execute(tx)
         .await
         .map_err(|e| match &e {
-            sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => {
-                ApiError::conflict("attempt_taken", "ese intento ya tiene una grabación de otra sesión")
-            }
+            sqlx::Error::Database(d) if d.constraint() == Some("grabaciones_intento") => intento_ocupado(),
             _ => e.into(),
         })?;
     Ok(())
@@ -368,8 +409,9 @@ pub async fn fijar_intento_grabacion(
             ))
         }
         None => {
-            let mut conn = s.0.db.acquire().await?;
-            fijar_intento(&mut conn, g.id, attempt_id).await?;
+            let mut tx = s.0.db.begin().await?;
+            fijar_intento(&mut tx, &g, attempt_id).await?;
+            tx.commit().await?;
         }
     }
     Ok(Json(json!({ "recording_id": g.id, "attempt_id": attempt_id })))
@@ -400,7 +442,7 @@ pub async fn guardar_encuadre(
             "sólo image/jpeg",
         ));
     }
-    sqlx::query("UPDATE grabaciones SET encuadre = $2, encuadre_en = now() WHERE id = $1")
+    sqlx::query("UPDATE grabaciones SET encuadre = $2, encuadre_en = now(), ultima_actividad = now() WHERE id = $1")
         .bind(g.id)
         .bind(cuerpo.as_ref())
         .execute(&s.0.db)
@@ -603,7 +645,7 @@ pub async fn confirmar(
         .await?;
     // El token del teléfono se activa ahora; reemplaza al de un teléfono anterior.
     sqlx::query(
-        "UPDATE grabaciones SET token_grabacion_hash = $2, token_grabacion_exp = now() + make_interval(secs => $3),
+        "UPDATE grabaciones SET token_grabacion_hash = $2, token_grabacion_exp = now() + make_interval(secs => $3), ultima_actividad = now(),
                 estado = CASE WHEN estado = 'pendiente' THEN 'grabando' ELSE estado END
          WHERE id = $1",
     )
@@ -635,7 +677,18 @@ pub async fn pedir_parte(
     Json(b): Json<PedidoParte>,
 ) -> ApiResult<Json<Value>> {
     let g = grabacion_de_telefono(&s, &headers, id).await?;
-    if !matches!(g.estado.as_str(), "grabando" | "cerrando") {
+    // Una que siguió en otra sesión recibe lo que le quedó pendiente mientras el video no se una.
+    let sucesora = match g.continua_en {
+        Some(id) => Some(grabacion_por_id(&s, id).await?.estado),
+        None => None,
+    };
+    if g.reabrible() {
+        let mut conn = s.0.db.acquire().await?;
+        reabrir(&mut conn, g.id).await?;
+    } else if !matches!(
+        sucesora.as_deref().unwrap_or(&g.estado),
+        "pendiente" | "grabando" | "cerrando"
+    ) {
         return Err(ApiError::conflict(
             "recording_closed",
             "la grabación ya no recibe partes",
@@ -679,6 +732,10 @@ pub async fn pedir_parte(
     let Some((_, pedida)) = row else {
         return Err(ApiError::conflict("part_already_uploaded", "esa parte ya se subió"));
     };
+    sqlx::query("UPDATE grabaciones SET ultima_actividad = now() WHERE id = $1")
+        .bind(g.id)
+        .execute(&s.0.db)
+        .await?;
     let now = unix_now();
     let url =
         s.0.almacen
@@ -693,8 +750,13 @@ pub async fn pedir_parte(
         "headers": url.headers,
         "expires_at": url.expires_at,
         "part_time": ts(pedida),
-        // El teléfono deja de grabar cuando ve `cerrando` (la app terminó el examen).
-        "recording_status": g.estado,
+        // El teléfono deja de grabar cuando ve `cerrando`: la app terminó el examen, o el examen
+        // siguió en otra sesión con su propia grabación.
+        "recording_status": match (g.estado.as_str(), g.reabrible()) {
+            ("continuada", _) => "cerrando",
+            (_, true) => "grabando",
+            (e, _) => e,
+        },
         "server_time": now,
     })))
 }
@@ -750,6 +812,10 @@ pub async fn parte_subida(
             "la parte supera el tamaño pedido",
         ));
     }
+    sqlx::query("UPDATE grabaciones SET ultima_actividad = now() WHERE id = $1")
+        .bind(g.id)
+        .execute(&s.0.db)
+        .await?;
     let (t,): (OffsetDateTime,) = sqlx::query_as(
         "UPDATE partes SET subida_en = now(), sha256 = $3, bytes = $4 WHERE grabacion_id = $1 AND numero = $2 RETURNING subida_en",
     )
@@ -772,8 +838,13 @@ pub async fn cerrar(State(s): State<AppState>, headers: HeaderMap, Path(id): Pat
         grabacion_de_telefono(&s, &headers, id).await?
     };
     let (estado, cierre): (String, Option<OffsetDateTime>) = sqlx::query_as(
-        "UPDATE grabaciones SET estado = CASE WHEN estado IN ('pendiente', 'grabando') THEN 'cerrando' ELSE estado END,
-                cierre_pedido_en = COALESCE(cierre_pedido_en, now())
+        // Si ya la había cerrado el servicio, se une otra vez con lo que haya llegado después.
+        "UPDATE grabaciones SET
+                estado = CASE WHEN estado IN ('pendiente', 'grabando') OR (cierre_automatico
+                    AND estado IN ('procesando', 'lista', 'sin_grabacion')) THEN 'cerrando' ELSE estado END,
+                cierre_pedido_en = CASE WHEN cierre_automatico THEN now() ELSE COALESCE(cierre_pedido_en, now()) END,
+                intentos_union = CASE WHEN cierre_automatico THEN 0 ELSE intentos_union END,
+                cierre_automatico = false
          WHERE id = $1 RETURNING estado, cierre_pedido_en",
     )
     .bind(g.id)

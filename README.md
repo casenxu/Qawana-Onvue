@@ -78,6 +78,13 @@ Contrato completo en [`openapi.yaml`](openapi.yaml).
 | `GET /ver?t=…` | docente (desde Moodle) | reproductor con URL del CDN firmada |
 | `GET /descargar?t=…` | docente (desde Moodle) | redirige al CDN con `attachment` |
 
+**Cierre automático (2026-12-23).** Si la app no avisa el fin (se cerró, falló la red), el servicio
+cierra solo la grabación que lleva 5 min sin recibir video (`ONVUE_IDLE_SECS`; 15 min si todavía no
+llegó ninguna parte, `ONVUE_IDLE_EMPTY_SECS`). Queda con `cierre_automatico`: si después llega más
+video, se reabre y se une todo otra vez. Si el estudiante vuelve a abrir el examen (sesión nueva,
+mismo intento), la grabación anterior pasa a `continuada` y sus partes van al principio del video
+de la nueva. `bash deploy/estado-grabaciones.sh` lista las últimas y su estado.
+
 Estados de una grabación: `pendiente → grabando → cerrando → procesando →
 lista | sin_grabacion | fallida`.
 

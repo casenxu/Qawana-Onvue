@@ -38,21 +38,31 @@ pub async fn bucle(s: AppState) {
     }
 }
 
-/// Toma la siguiente grabación lista para unir: cerrada hace más de la espera,
-/// o abandonada (el token del teléfono venció sin cierre).
+/// Toma la siguiente grabación lista para unir: cerrada hace más de la espera, o abandonada: dejó
+/// de llegar video (la app no pudo avisar el fin) o venció el token de quien graba. La abandonada
+/// queda con `cierre_automatico`: si después llega más video, se reabre (`api::pedir_parte`).
 pub async fn siguiente(s: &AppState) -> Result<Option<Grabacion>, sqlx::Error> {
     sqlx::query_as::<_, Grabacion>(&format!(
         "UPDATE grabaciones SET estado = 'procesando', intentos_union = intentos_union + 1,
-                cierre_pedido_en = COALESCE(cierre_pedido_en, now())
+                cierre_pedido_en = COALESCE(cierre_pedido_en, now()),
+                cierre_automatico = cierre_automatico OR estado <> 'cerrando'
          WHERE id = (
-            SELECT id FROM grabaciones
+            SELECT g.id FROM grabaciones g
             WHERE (estado = 'cerrando' AND cierre_pedido_en < now() - make_interval(secs => $1))
-               OR (estado = 'grabando' AND token_grabacion_exp < now())
+               OR ((estado = 'grabando' OR (estado = 'pendiente'
+                        AND EXISTS (SELECT 1 FROM grabaciones c WHERE c.continua_en = g.id))) AND (
+                    token_grabacion_exp < now()
+                    OR ultima_actividad < now() - make_interval(secs => $3)
+                    OR (ultima_actividad < now() - make_interval(secs => $2)
+                        AND EXISTS (SELECT 1 FROM partes p WHERE p.subida_en IS NOT NULL AND (p.grabacion_id = g.id
+                            OR p.grabacion_id IN (SELECT c.id FROM grabaciones c WHERE c.continua_en = g.id))))))
             ORDER BY cierre_pedido_en NULLS LAST
             LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING {COLUMNAS}"
     ))
     .bind(s.0.cfg.finish_grace_secs as f64)
+    .bind(s.0.cfg.idle_secs as f64)
+    .bind(s.0.cfg.idle_empty_secs as f64)
     .fetch_optional(&s.0.db)
     .await
 }
@@ -62,6 +72,87 @@ async fn limpiar(s: &AppState) {
         .execute(&s.0.db)
         .await;
     vencer(s).await;
+    limpiar_reemplazadas(s).await;
+}
+
+/// Lo que se guardó por si llegaba más video y ya no hace falta:
+/// * partes del computador de una grabación que cerró el servicio, cuando vence su token;
+/// * el video parcial de una grabación que siguió en otra sesión (va incluido en el nuevo).
+pub async fn limpiar_reemplazadas(s: &AppState) {
+    let filas: Vec<Grabacion> = match sqlx::query_as(&format!(
+        "SELECT {COLUMNAS} FROM grabaciones
+         WHERE (estado = 'lista' AND cierre_automatico AND token_grabacion_exp < now())
+            OR (estado = 'continuada' AND final_sha256 IS NOT NULL) LIMIT 50"
+    ))
+    .fetch_all(&s.0.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tracing::error!("buscar grabaciones reemplazadas: {e}"),
+    };
+    for g in filas {
+        let r = if g.estado == "continuada" {
+            match borrar_resultado(s, &g).await {
+                Ok(()) => sqlx::query(
+                    "UPDATE grabaciones SET final_sha256 = NULL, final_bytes = NULL, miniaturas = NULL WHERE id = $1",
+                )
+                .bind(g.id)
+                .execute(&s.0.db)
+                .await
+                .map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            }
+        } else {
+            match partes_de(s, g.id).await {
+                Ok(partes) => {
+                    if g.es_escritorio() {
+                        borrar_partes(s, &g, &partes).await;
+                    }
+                    sqlx::query("UPDATE grabaciones SET cierre_automatico = false WHERE id = $1 AND estado = 'lista'")
+                        .bind(g.id)
+                        .execute(&s.0.db)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = r {
+            tracing::warn!(grabacion = %g.id, "limpieza pendiente: {e}");
+        }
+    }
+}
+
+/// Borra del bucket el MP4, el manifiesto y las miniaturas.
+async fn borrar_resultado(s: &AppState, g: &Grabacion) -> Result<(), String> {
+    let mut objetos = vec![g.objeto_final(), g.objeto_manifiesto()];
+    objetos.extend((1..=g.miniaturas.unwrap_or(0).max(0) as usize).map(|i| g.objeto_miniatura(i)));
+    for o in &objetos {
+        s.0.almacen.borrar(o).await?;
+    }
+    Ok(())
+}
+
+async fn borrar_partes(s: &AppState, g: &Grabacion, partes: &[Parte]) {
+    for p in partes {
+        if let Err(e) = s.0.almacen.borrar(&p.objeto).await {
+            tracing::warn!(grabacion = %g.id, "no se pudo borrar la parte {}: {e}", p.numero);
+        }
+    }
+}
+
+/// Partes subidas de una grabación y, antes, las de las sesiones anteriores del mismo intento.
+async fn partes_de(s: &AppState, id: Uuid) -> Result<Vec<Parte>, String> {
+    sqlx::query_as(
+        "SELECT p.grabacion_id, p.numero, p.objeto, p.tipo, p.pedida_en, p.subida_en, p.sha256, p.bytes
+         FROM partes p JOIN grabaciones g ON g.id = p.grabacion_id
+         WHERE (g.id = $1 OR g.continua_en = $1) AND p.subida_en IS NOT NULL
+         ORDER BY g.creada_en, g.id, p.numero",
+    )
+    .bind(id)
+    .fetch_all(&s.0.db)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Grabaciones que pasaron su retención (perfil Laboratorio: 30 días): se borra el video, las
@@ -82,16 +173,7 @@ pub async fn vencer(s: &AppState) -> usize {
     };
     let mut n = 0;
     for g in vencidas {
-        let mut objetos = vec![g.objeto_final(), g.objeto_manifiesto()];
-        objetos.extend((1..=g.miniaturas.unwrap_or(0).max(0) as usize).map(|i| g.objeto_miniatura(i)));
-        let mut error = None;
-        for o in &objetos {
-            if let Err(e) = s.0.almacen.borrar(o).await {
-                error = Some(e);
-                break;
-            }
-        }
-        if let Some(e) = error {
+        if let Err(e) = borrar_resultado(s, &g).await {
             tracing::warn!(grabacion = %g.id, "no se pudo borrar al vencer: {e}");
             continue;
         }
@@ -108,7 +190,8 @@ pub async fn vencer(s: &AppState) -> usize {
 }
 
 /// Une una grabación y deja el resultado en la base. Los errores se reintentan
-/// hasta `max_merge_attempts`; después la grabación queda `fallida`.
+/// hasta `max_merge_attempts`; después la grabación queda `fallida`. Si mientras se unía llegó más
+/// video (se reabrió), este resultado no se anota: se une otra vez al cerrarse.
 pub async fn procesar(s: &AppState, g: Grabacion) {
     let dir = PathBuf::from(&s.0.cfg.work_dir).join(g.id.to_string());
     let r = unir(s, &g, &dir).await;
@@ -116,7 +199,7 @@ pub async fn procesar(s: &AppState, g: Grabacion) {
     let db = &s.0.db;
     let res = match r {
         Ok(Resultado::SinPartes) => {
-            sqlx::query("UPDATE grabaciones SET estado = 'sin_grabacion', procesada_en = now() WHERE id = $1")
+            sqlx::query("UPDATE grabaciones SET estado = 'sin_grabacion', procesada_en = now() WHERE id = $1 AND estado = 'procesando'")
                 .bind(g.id)
                 .execute(db)
                 .await
@@ -127,7 +210,7 @@ pub async fn procesar(s: &AppState, g: Grabacion) {
                         final_sha256 = $2, final_bytes = $3, duracion_seg = $4, miniaturas = $5, huecos = $6,
                         vence_en = CASE WHEN retencion_dias IS NULL THEN NULL
                                         ELSE now() + make_interval(days => retencion_dias) END
-                 WHERE id = $1",
+                 WHERE id = $1 AND estado = 'procesando'",
             )
             .bind(g.id)
             .bind(&m.final_.sha256)
@@ -143,7 +226,7 @@ pub async fn procesar(s: &AppState, g: Grabacion) {
             let fallida = g.intentos_union >= s.0.cfg.max_merge_attempts;
             sqlx::query(
                 "UPDATE grabaciones SET estado = CASE WHEN $3 THEN 'fallida' ELSE 'cerrando' END,
-                        cierre_pedido_en = now(), error_union = $2 WHERE id = $1",
+                        cierre_pedido_en = now(), error_union = $2 WHERE id = $1 AND estado = 'procesando'",
             )
             .bind(g.id)
             .bind(e.chars().take(2000).collect::<String>())
@@ -163,14 +246,7 @@ pub enum Resultado {
 }
 
 async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, String> {
-    let partes: Vec<Parte> = sqlx::query_as(
-        "SELECT numero, objeto, tipo, pedida_en, subida_en, sha256, bytes FROM partes
-         WHERE grabacion_id = $1 AND subida_en IS NOT NULL ORDER BY numero",
-    )
-    .bind(g.id)
-    .fetch_all(&s.0.db)
-    .await
-    .map_err(|e| e.to_string())?;
+    let partes = partes_de(s, g.id).await?;
     if partes.is_empty() {
         return Ok(Resultado::SinPartes);
     }
@@ -182,9 +258,10 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
     // 1. Bajar las partes y comprobar su hash.
     let almacen = &s.0.almacen;
     let mut lista = String::new();
-    for p in &partes {
-        let nombre = p.objeto.rsplit('/').next().unwrap_or("parte");
-        let destino = dir.join(nombre);
+    for (i, p) in partes.iter().enumerate() {
+        // Por orden y no por número: dos sesiones del mismo intento repiten números.
+        let nombre = format!("{:06}.{}", i + 1, p.objeto.rsplit('.').next().unwrap_or("mp4"));
+        let destino = dir.join(&nombre);
         almacen.descargar(&p.objeto, &destino).await?;
         let sha = sha256_archivo(&destino).await?;
         if p.sha256.as_deref() != Some(sha.as_str()) {
@@ -199,7 +276,12 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
     // 2. Unir en H.264 con faststart para ver por rangos. El teléfono no graba audio; el
     //    computador sí (AAC), salvo con el perfil «Solo Monitor», que graba la pantalla.
     let ffmpeg = &s.0.cfg.ffmpeg;
-    correr(ffmpeg, dir, &args_union(g.con_audio, alto_maximo(g.es_escritorio(), g.con_audio))).await?;
+    correr(
+        ffmpeg,
+        dir,
+        &args_union(g.con_audio, alto_maximo(g.es_escritorio(), g.con_audio)),
+    )
+    .await?;
     // 3. Una miniatura por minuto.
     correr(ffmpeg, dir, &args_miniaturas()).await?;
 
@@ -234,12 +316,10 @@ async fn unir(s: &AppState, g: &Grabacion, dir: &Path) -> Result<Resultado, Stri
     // 5. Las partes del computador se borran: el MP4 ya está verificado contra sus hashes, que
     //    quedan en el manifiesto, y así no se paga dos veces el almacenamiento. Las del
     //    teléfono se guardan como el original de la evidencia.
-    if g.es_escritorio() {
-        for p in &partes {
-            if let Err(e) = almacen.borrar(&p.objeto).await {
-                tracing::warn!(grabacion = %g.id, "no se pudo borrar la parte {}: {e}", p.numero);
-            }
-        }
+    //    Si la cerró el servicio se guardan hasta que venza el token (`limpiar_reemplazadas`):
+    //    puede llegar más video y hay que unirlo todo otra vez.
+    if g.es_escritorio() && !g.cierre_automatico {
+        borrar_partes(s, g, &partes).await;
     }
     Ok(Resultado::Lista(Box::new(m)))
 }
@@ -317,9 +397,9 @@ fn manifiesto(
     duracion: f64,
     miniaturas: Vec<String>,
 ) -> Manifiesto {
-    let tiempos: Vec<(i32, i64)> = partes
-        .iter()
-        .map(|p| (p.numero, p.pedida_en.unix_timestamp()))
+    let tramos: Vec<Vec<(i32, i64)>> = partes
+        .chunk_by(|a, b| a.grabacion_id == b.grabacion_id)
+        .map(|t| t.iter().map(|p| (p.numero, p.pedida_en.unix_timestamp())).collect())
         .collect();
     Manifiesto {
         version: 1,
@@ -335,7 +415,7 @@ fn manifiesto(
         attempt_id: g.attempt_id,
         moodle_user_id: g.moodle_user_id,
         segundos_parte: s.0.cfg.part_seconds,
-        huecos: grabacion::huecos(&tiempos, s.0.cfg.part_seconds),
+        huecos: grabacion::huecos_por_tramos(&tramos, s.0.cfg.part_seconds),
         partes: partes
             .iter()
             .map(|p| ParteManifiesto {

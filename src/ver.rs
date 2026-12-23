@@ -106,7 +106,10 @@ fn hora(t: i64) -> String {
 fn estado_legible(estado: &str) -> &'static str {
     match estado {
         "pendiente" => "El teléfono todavía no se emparejó.",
-        "grabando" => "La grabación está en curso.",
+        "grabando" => {
+            "La grabación está en curso. Si el examen ya terminó, se cierra sola unos 5 minutos después \
+             del último video recibido; vuelve a intentarlo en unos minutos."
+        }
         "cerrando" | "procesando" => "La grabación se está procesando. Vuelve a intentarlo en unos minutos.",
         "sin_grabacion" => "No hay video para este intento.",
         "fallida" => "No se pudo procesar la grabación. Avisa a soporte de Qawana.",
@@ -179,6 +182,9 @@ pub async fn ver(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<
     let titulo = titulo(c.source);
     let estado = if g.vencida(unix_now()) {
         "vencida"
+    } else if g.inactiva(s.0.cfg.idle_secs, unix_now()) {
+        // Ya no llega video: está en la cola para cerrarse y unirse, no «en curso».
+        "procesando"
     } else {
         g.estado.as_str()
     };

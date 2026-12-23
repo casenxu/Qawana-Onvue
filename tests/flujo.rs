@@ -624,7 +624,9 @@ async fn el_intento_se_fija_despues_de_emparejar(db: PgPool) {
         .pedir("PUT", &uri, Some(&sesion), Some(json!({"attempt_id": 1301})))
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    // Otra sesión no puede fijarlo ni tomar el mismo intento.
+    // Otra sesión no puede fijarlo ni, con el examen ya cerrado, tomar el mismo intento.
+    e.pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&sesion), None)
+        .await;
     let otra = e.sesion("exs_11", "");
     let (st, _) = e
         .pedir("PUT", &uri, Some(&otra), Some(json!({"attempt_id": 1300})))
@@ -1162,4 +1164,226 @@ fn alto_del_video_final() {
     assert_eq!(alto_maximo(true, true), 480);
     assert_eq!(alto_maximo(true, false), 900);
     assert!(args_union(false, 900).iter().any(|a| a.contains("min(900,")));
+}
+
+/// Hace como si el último video hubiera llegado hace `segs` segundos.
+async fn envejecer(db: &PgPool, rec: &str, segs: i32) {
+    sqlx::query(
+        "UPDATE grabaciones SET ultima_actividad = now() - make_interval(secs => $2),
+                cierre_pedido_en = cierre_pedido_en - make_interval(secs => $2) WHERE id = $1::uuid",
+    )
+    .bind(rec)
+    .bind(segs as f64)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// Lo que hace el bucle del servicio: toma la siguiente y la une. `None`: no hay nada por unir.
+async fn turno(e: &Entorno) -> Option<String> {
+    let g = qawana_onvue::union::siguiente(&e.state).await.unwrap()?;
+    let id = g.id;
+    qawana_onvue::union::procesar(&e.state, g).await;
+    Some(estado_de(&e.state.0.db, &id.to_string()).await)
+}
+
+async fn estado_de(db: &PgPool, rec: &str) -> String {
+    sqlx::query_scalar("SELECT estado FROM grabaciones WHERE id = $1::uuid")
+        .bind(rec)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+impl Entorno {
+    /// La app empieza a grabar el examen (cámara o pantalla): (recording_id, token, next_part).
+    async fn grabar_examen(&self, sesion: &str, attempt_id: i64, audio: bool) -> (String, String, i64) {
+        let cuerpo = json!({"course_id": 7, "cmid": 31, "attempt_id": attempt_id, "audio": audio});
+        let (st, r) = self.pedir("POST", "/v1/recordings", Some(sesion), Some(cuerpo)).await;
+        assert_eq!(st, StatusCode::CREATED, "{r}");
+        (
+            r["recording_id"].as_str().unwrap().into(),
+            r["recording_token"].as_str().unwrap().into(),
+            r["next_part"].as_i64().unwrap(),
+        )
+    }
+    async fn pagina(&self, attempt_id: i64, source: Fuente) -> String {
+        let t = self.acceso_de(Accion::View, attempt_id, "https://onvue.qawana.app", source);
+        self.pedir_crudo("GET", &format!("/ver?t={t}"), None, None).await.2
+    }
+}
+
+/// Casen, 2026-12-23: el intento terminó y las tres grabaciones (cámara lateral, cámara y
+/// pantalla) seguían «en curso» porque la app no avisó el cierre.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn las_tres_grabaciones_se_cierran_solas_sin_aviso_de_la_app(db: PgPool) {
+    let e = entorno(db.clone());
+    let (lateral, tl, _) = e.emparejar("exs_t1", 3001).await;
+    let (camara, tc, _) = e.grabar_examen(&e.sesion("exs_t2", ""), 3002, true).await;
+    let (pantalla, tp, _) = e.grabar_examen(&e.sesion("exs_t3", ""), 3003, false).await;
+    for (rec, tok) in [(&lateral, &tl), (&camara, &tc), (&pantalla, &tp)] {
+        e.subir_parte(rec, tok, 1, b"uno").await;
+        e.subir_parte(rec, tok, 2, b"dos").await;
+    }
+    let casos = [
+        (&lateral, 3001, Fuente::Phone),
+        (&camara, 3002, Fuente::Desktop),
+        (&pantalla, 3003, Fuente::Desktop),
+    ];
+    // Durante el examen no se toca.
+    assert_eq!(turno(&e).await, None);
+    for (rec, intento, fuente) in casos {
+        assert!(e.pagina(intento, fuente).await.contains("está en curso"));
+        envejecer(&db, rec, 301).await;
+        assert!(e.pagina(intento, fuente).await.contains("se está procesando"));
+    }
+    for _ in 0..3 {
+        assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    }
+    assert_eq!(turno(&e).await, None);
+    for (rec, intento, fuente) in casos {
+        assert_eq!(estado_de(&db, rec).await, "lista");
+        assert!(e.pagina(intento, fuente).await.contains("<video controls"));
+    }
+}
+
+/// Corte largo de internet: se cerró sola, después llegó el resto y el video queda completo.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn si_llega_mas_video_se_reabre_y_queda_completo(db: PgPool) {
+    let e = entorno(db.clone());
+    let (rec, token, _) = e.grabar_examen(&e.sesion("exs_r1", ""), 3100, true).await;
+    e.subir_parte(&rec, &token, 1, b"uno").await;
+    envejecer(&db, &rec, 301).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+
+    e.subir_parte(&rec, &token, 2, b"dos").await;
+    assert_eq!(estado_de(&db, &rec).await, "grabando");
+    let (st, f) = e
+        .pedir("POST", &format!("/v1/recordings/{rec}/finish"), Some(&token), None)
+        .await;
+    assert_eq!((st, f["status"].as_str()), (StatusCode::OK, Some("cerrando")));
+    envejecer(&db, &rec, 130).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    let carpeta = "escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_r1";
+    let mp4 = std::fs::read(e.bucket.ruta(&format!("{carpeta}/final.mp4"))).unwrap();
+    assert_eq!(mp4, b"unodos");
+    // Cerrada por la app: las partes ya no hacen falta y no se reabre.
+    assert!(!e.bucket.ruta(&format!("{carpeta}/partes/000001.webm")).exists());
+    let (st, _) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{rec}/parts"),
+            Some(&token),
+            Some(json!({"n": 3, "content_type": "video/mp4", "bytes": 5})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}
+
+/// Llega video mientras se está uniendo: ese resultado incompleto no se anota.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn video_que_llega_durante_la_union(db: PgPool) {
+    let e = entorno(db.clone());
+    let (rec, token, _) = e.grabar_examen(&e.sesion("exs_r2", ""), 3101, true).await;
+    e.subir_parte(&rec, &token, 1, b"uno").await;
+    envejecer(&db, &rec, 301).await;
+    let g = qawana_onvue::union::siguiente(&e.state).await.unwrap().unwrap();
+    e.subir_parte(&rec, &token, 2, b"dos").await;
+    qawana_onvue::union::procesar(&e.state, g).await;
+    assert_eq!(estado_de(&db, &rec).await, "grabando");
+    envejecer(&db, &rec, 301).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    // Al vencer el token se borran las partes guardadas por si llegaba más.
+    let parte = "escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones/exs_r2/partes/000001.webm";
+    assert!(e.bucket.ruta(parte).exists());
+    sqlx::query("UPDATE grabaciones SET token_grabacion_exp = now() - interval '1 minute'")
+        .execute(&db)
+        .await
+        .unwrap();
+    qawana_onvue::union::limpiar_reemplazadas(&e.state).await;
+    assert!(!e.bucket.ruta(parte).exists());
+    assert_eq!(turno(&e).await, None);
+}
+
+/// El estudiante cierra la app y vuelve a abrir el examen: sesión nueva, mismo intento. Antes la
+/// segunda no podía grabar («attempt_taken») y la primera quedaba abierta.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn reabrir_el_examen_une_todo_en_un_video(db: PgPool) {
+    let e = entorno(db.clone());
+    // Computador; la primera sesión alcanzó a cerrarse sola.
+    let (a, ta, _) = e.grabar_examen(&e.sesion("exs_c1", ""), 3200, true).await;
+    e.subir_parte(&a, &ta, 1, b"uno").await;
+    envejecer(&db, &a, 301).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    let (b, tb, sig) = e.grabar_examen(&e.sesion("exs_c2", ""), 3200, true).await;
+    assert_eq!(sig, 1);
+    e.subir_parte(&b, &tb, 1, b"dos").await;
+    let (c, tc, _) = e.grabar_examen(&e.sesion("exs_c3", ""), 3200, true).await;
+    e.subir_parte(&c, &tc, 1, b"tres").await;
+    // Lo que le quedó pendiente a la sesión anterior todavía entra, en su lugar.
+    e.subir_parte(&b, &tb, 2, b"dos-b").await;
+    assert_eq!(estado_de(&db, &b).await, "continuada");
+    e.pedir("POST", &format!("/v1/recordings/{c}/finish"), Some(&tc), None)
+        .await;
+    envejecer(&db, &c, 130).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    let base = "escritorio/sitios/site_1/cursos/7/cuestionarios/31/sesiones";
+    let mp4 = std::fs::read(e.bucket.ruta(&format!("{base}/exs_c3/final.mp4"))).unwrap();
+    assert_eq!(mp4, b"unodosdos-btres");
+    // El video parcial de la primera sesión se borra.
+    assert!(e.bucket.ruta(&format!("{base}/exs_c1/final.mp4")).exists());
+    qawana_onvue::union::limpiar_reemplazadas(&e.state).await;
+    assert!(!e.bucket.ruta(&format!("{base}/exs_c1/final.mp4")).exists());
+    assert!(e.pagina(3200, Fuente::Desktop).await.contains("exs_c3/final.mp4"));
+
+    // Teléfono: el intento llega después de emparejar; al anterior se le pide parar.
+    let (t1, k1, _) = e.emparejar("exs_p1", 3300).await;
+    e.subir_parte(&t1, &k1, 1, b"A").await;
+    let (t2, k2, s2) = e.emparejar("exs_p2", 3300).await;
+    let (st, u) = e
+        .pedir(
+            "POST",
+            &format!("/v1/recordings/{t1}/parts"),
+            Some(&k1),
+            Some(json!({"n": 2, "content_type": "video/webm", "bytes": 5})),
+        )
+        .await;
+    assert_eq!((st, u["recording_status"].as_str()), (StatusCode::OK, Some("cerrando")));
+    e.subir_parte(&t2, &k2, 1, b"B").await;
+    e.pedir("POST", &format!("/v1/recordings/{t2}/finish"), Some(&s2), None)
+        .await;
+    envejecer(&db, &t2, 130).await;
+    assert_eq!(turno(&e).await.as_deref(), Some("lista"));
+    let base = "sitios/site_1/cursos/7/cuestionarios/31/sesiones";
+    let mp4 = std::fs::read(e.bucket.ruta(&format!("{base}/exs_p2/final.mp4"))).unwrap();
+    assert_eq!(mp4, b"AB");
+    assert!(
+        e.bucket.ruta(&format!("{base}/exs_p1/partes/000001.webm")).exists(),
+        "evidencia original"
+    );
+}
+
+/// El mismo intento de otro estudiante no se puede tomar.
+#[sqlx::test(migrator = "qawana_onvue::MIGRATOR")]
+async fn un_intento_ajeno_no_se_toma(db: PgPool) {
+    let e = entorno(db.clone());
+    let (a, _, _) = e.grabar_examen(&e.sesion("exs_x1", ""), 3400, true).await;
+    sqlx::query("UPDATE grabaciones SET moodle_user_id = 99 WHERE id = $1::uuid")
+        .bind(&a)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (st, err) = e
+        .pedir(
+            "POST",
+            "/v1/recordings",
+            Some(&e.sesion("exs_x2", "")),
+            Some(json!({"course_id": 7, "cmid": 31, "attempt_id": 3400})),
+        )
+        .await;
+    assert_eq!(
+        (st, err["title"].as_str()),
+        (StatusCode::CONFLICT, Some("attempt_taken"))
+    );
+    assert_eq!(estado_de(&db, &a).await, "grabando");
 }

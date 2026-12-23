@@ -45,6 +45,12 @@ pub struct Config {
     pub cdn_url_ttl_secs: i64,
     /// Espera tras el cierre para que el teléfono suba lo que falte.
     pub finish_grace_secs: i64,
+    /// `ONVUE_IDLE_SECS`: sin partes nuevas en este tiempo, la grabación se cierra sola (la app no
+    /// avisó el fin). Si después llega más video, se reabre y se une de nuevo.
+    pub idle_secs: i64,
+    /// `ONVUE_IDLE_EMPTY_SECS`: lo mismo cuando todavía no llegó ninguna parte (el estudiante
+    /// puede seguir en los pasos previos al examen).
+    pub idle_empty_secs: i64,
     pub max_confirm_attempts: i32,
     pub max_merge_attempts: i32,
 }
@@ -77,6 +83,8 @@ impl Config {
             part_seconds: num("ONVUE_PART_SECONDS", 10),
             part_max_bytes: num("ONVUE_PART_MAX_BYTES", 8 * 1024 * 1024),
             finish_grace_secs: num("ONVUE_FINISH_GRACE_SECS", 120),
+            idle_secs: num("ONVUE_IDLE_SECS", 5 * 60),
+            idle_empty_secs: num("ONVUE_IDLE_EMPTY_SECS", 15 * 60),
             desktop_token_ttl_secs: num("ONVUE_DESKTOP_TOKEN_TTL_SECS", 12 * 3600),
             desktop_retention_days: num("ONVUE_DESKTOP_RETENTION_DAYS", 30) as i32,
             ..Self::defaults()
@@ -109,6 +117,8 @@ impl Config {
             upload_url_ttl_secs: 120,
             cdn_url_ttl_secs: 5 * 60,
             finish_grace_secs: 120,
+            idle_secs: 5 * 60,
+            idle_empty_secs: 15 * 60,
             max_confirm_attempts: 5,
             max_merge_attempts: 3,
         }

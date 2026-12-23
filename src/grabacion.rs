@@ -35,12 +35,18 @@ pub struct Grabacion {
     pub retencion_dias: Option<i32>,
     /// Cuándo se borra el video (se fija al unirlo).
     pub vence_en: Option<OffsetDateTime>,
+    /// Última señal de quien graba (token, foto del encuadre o parte).
+    pub ultima_actividad: OffsetDateTime,
+    /// La cerró el servicio por falta de video: si llega más, se reabre.
+    pub cierre_automatico: bool,
+    /// El intento siguió en otra sesión: sus partes se unen en esa grabación.
+    pub continua_en: Option<Uuid>,
 }
 
 pub const COLUMNAS: &str = "id, session_id, institution_id, site_id, moodle_user_id, course_id, quiz_id, cmid, \
      attempt_id, estado, token_grabacion_exp, creada_en, cierre_pedido_en, procesada_en, intentos_union, \
      error_union, final_sha256, final_bytes, duracion_seg, miniaturas, huecos, fuente, con_audio, \
-     retencion_dias, vence_en";
+     retencion_dias, vence_en, ultima_actividad, cierre_automatico, continua_en";
 
 pub const FUENTE_TELEFONO: &str = "telefono";
 pub const FUENTE_ESCRITORIO: &str = "escritorio";
@@ -52,6 +58,8 @@ pub const PREFIJO_ESCRITORIO: &str = "escritorio";
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Parte {
+    /// La grabación donde se subió: la misma o una anterior del mismo intento.
+    pub grabacion_id: Uuid,
     pub numero: i32,
     pub objeto: String,
     pub tipo: String,
@@ -87,6 +95,18 @@ impl Grabacion {
     /// ¿Ya pasó su retención (aunque la limpieza todavía no la marque `vencida`)?
     pub fn vencida(&self, now: i64) -> bool {
         self.estado == "vencida" || self.vence_en.is_some_and(|v| v.unix_timestamp() <= now)
+    }
+    /// ¿La cerró el servicio y todavía puede recibir más video?
+    pub fn reabrible(&self) -> bool {
+        self.cierre_automatico
+            && matches!(
+                self.estado.as_str(),
+                "cerrando" | "procesando" | "lista" | "sin_grabacion"
+            )
+    }
+    /// Figura `grabando` pero ya no llega video: está por cerrarse sola.
+    pub fn inactiva(&self, idle_secs: i64, now: i64) -> bool {
+        self.estado == "grabando" && now - self.ultima_actividad.unix_timestamp() >= idle_secs
     }
     pub fn objeto_parte(&self, n: i32, ext: &str) -> String {
         format!("{}/partes/{n:06}.{ext}", self.carpeta())
@@ -164,6 +184,27 @@ pub fn huecos(partes: &[(i32, i64)], segundos_parte: i64) -> Vec<Hueco> {
                 partes: vec![],
             });
         }
+    }
+    out
+}
+
+/// Huecos de un video hecho con varias grabaciones del mismo intento (la app se cerró y se volvió
+/// a abrir): los de cada tramo, numerados aparte, y el tiempo sin video entre tramo y tramo.
+pub fn huecos_por_tramos(tramos: &[Vec<(i32, i64)>], segundos_parte: i64) -> Vec<Hueco> {
+    let mut out = Vec::new();
+    let mut fin_anterior: Option<i64> = None;
+    for t in tramos.iter().filter(|t| !t.is_empty()) {
+        let inicio = t.iter().map(|p| p.1).min().unwrap_or(0) - segundos_parte;
+        if let Some(fin) = fin_anterior.filter(|fin| inicio - fin > segundos_parte) {
+            out.push(Hueco {
+                desde: fin,
+                hasta: inicio,
+                tipo: "sin_video".into(),
+                partes: vec![],
+            });
+        }
+        out.extend(huecos(t, segundos_parte));
+        fin_anterior = t.iter().map(|p| p.1).max();
     }
     out
 }
@@ -301,6 +342,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn huecos_entre_tramos_del_mismo_intento() {
+        let h = huecos_por_tramos(&[vec![(1, 110), (2, 120)], vec![], vec![(1, 310), (2, 320)]], 10);
+        assert_eq!(
+            h,
+            vec![Hueco {
+                desde: 120,
+                hasta: 300,
+                tipo: "sin_video".into(),
+                partes: vec![]
+            }]
+        );
+    }
+
     fn ejemplo() -> Grabacion {
         Grabacion {
             id: Uuid::nil(),
@@ -328,6 +383,9 @@ mod tests {
             con_audio: false,
             retencion_dias: None,
             vence_en: None,
+            ultima_actividad: OffsetDateTime::UNIX_EPOCH,
+            cierre_automatico: false,
+            continua_en: None,
         }
     }
 }
